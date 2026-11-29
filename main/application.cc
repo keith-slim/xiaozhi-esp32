@@ -862,9 +862,8 @@ void Application::InitializeProtocol(bool use_mqtt) {
                 StartNotification(std::move(url), std::move(subtitles));
             });
         } else if (strcmp(type->valuestring, "glyphs") == 0) {
-            // Standalone speech gets bounded glyph batches from Docker before
-            // each subtitle. The normal TTS/STT glyph path is unchanged.
-            if (!IsAnnouncementActive()) return;
+            // The server can send extra glyph batches before a subtitle.
+            // Parse verifies the frame against the advertised font profile.
             std::vector<TextGlyph> glyphs;
             uint8_t bpp = 0;
             if (TextGlyphPayload::Parse(root, glyphs, bpp) && !glyphs.empty()) {

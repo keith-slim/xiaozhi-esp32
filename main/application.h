@@ -171,9 +171,13 @@ private:
     Application();
     ~Application();
 
+    bool ScheduleMainTask(std::function<void()>&& callback, bool playback_transition);
+    void ReportPlaybackQueueOverflow();
+
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
     std::atomic<uint32_t> dropped_main_tasks_{0};
+    std::atomic<bool> playback_queue_overflow_{false};
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;

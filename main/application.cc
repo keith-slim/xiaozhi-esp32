@@ -275,6 +275,11 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            if (playback_queue_overflow_.exchange(false)) {
+                ClearPendingTtsAudio();
+                audio_service_.ResetDecoder();
+                if (protocol_) protocol_->CloseAudioChannel(false);
+            }
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
@@ -923,17 +928,18 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     strcmp(speech_kind->valuestring, "conversation") == 0;
                 const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
                 PrepareTtsStart();
-                if (!Schedule([this, normal, generation]() {
-                    normal_tts_generation_ = normal && !IsAnnouncementActive() && protocol_ &&
-                        protocol_->connection_generation() == generation ? generation : 0;
+                if (!ScheduleMainTask([this, normal, generation]() {
+                    if (!protocol_ || protocol_->connection_generation() != generation) return;
+                    normal_tts_generation_ = normal && !IsAnnouncementActive() ? generation : 0;
                     tts_remark_session_.clear();
                     aborted_ = false;
                     tts_stop_pending_ = false;
                     last_speech_subtitle_tick_ms_.store(0);
                     ActivateTtsPlayback();
-                })) {
+                }, true)) {
                     ReportTtsDiagnostics("schedule_failed", true);
                     ClearPendingTtsAudio();
+                    ReportPlaybackQueueOverflow();
                 }
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 ReportTtsDiagnostics("tts_stop");
@@ -944,7 +950,8 @@ void Application::InitializeProtocol(bool use_mqtt) {
                 std::string authorization;
                 if (normal && cJSON_IsString(remark) && std::strlen(remark->valuestring) == 36)
                     authorization = remark->valuestring;
-                Schedule([this, generation, authorization = std::move(authorization)]() {
+                if (!ScheduleMainTask([this, generation, authorization = std::move(authorization)]() {
+                    if (!protocol_ || protocol_->connection_generation() != generation) return;
                     if (GetDeviceState() != kDeviceStateSpeaking) return;
                     tts_remark_session_.clear();
                     if (!authorization.empty() && !IsAnnouncementActive() && !aborted_ &&
@@ -962,7 +969,9 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     tts_stop_pending_ = false;
                     if (IsAnnouncementActive()) FinishAnnouncement();
                     else FinishConversationPlayback();
-                });
+                }, true)) {
+                    ReportPlaybackQueueOverflow();
+                }
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
@@ -1893,11 +1902,25 @@ void Application::CancelSleepAnnouncement() {
 }
 
 bool Application::Schedule(std::function<void()>&& callback) {
+    return ScheduleMainTask(std::move(callback), false);
+}
+
+void Application::ReportPlaybackQueueOverflow() {
+    playback_queue_overflow_.store(true);
+    SetLastErrorMessage("Playback control queue full");
+    xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+}
+
+bool Application::ScheduleMainTask(std::function<void()>&& callback, bool playback_transition) {
     static constexpr size_t kMaxMainTasks = 128;
+    static constexpr size_t kReservedPlaybackTasks = 8;
+    // Keep start/stop in the same FIFO as the subtitles, even when ordinary
+    // work has filled its allocation. Preserve the overall memory bound.
+    const size_t limit = kMaxMainTasks + (playback_transition ? kReservedPlaybackTasks : 0);
     bool queued = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (main_tasks_.size() < kMaxMainTasks) {
+        if (main_tasks_.size() < limit) {
             main_tasks_.push_back(std::move(callback));
             queued = true;
         }

@@ -86,11 +86,12 @@ protected:
 
     int server_sample_rate_ = 24000;
     int server_frame_duration_ = 60;
-    bool error_occurred_ = false;
+    std::atomic<bool> error_occurred_{false};
     std::string session_id_;
     std::atomic<int64_t> last_incoming_time_us_{0};
 
     virtual bool SendText(const std::string& text) = 0;
+    bool SendJson(const cJSON* message);
     virtual void SetError(const std::string& message);
     void SetError(const std::string& message, const std::string& detail);
     virtual bool IsTimeout() const;

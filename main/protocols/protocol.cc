@@ -6,6 +6,19 @@
 
 #define TAG "Protocol"
 
+namespace {
+using JsonObject = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+
+JsonObject NewMessage(const char* type, const std::string* session = nullptr) {
+    JsonObject message(cJSON_CreateObject(), cJSON_Delete);
+    if (!message || !cJSON_AddStringToObject(message.get(), "type", type) ||
+        (session && !cJSON_AddStringToObject(message.get(), "session_id", session->c_str()))) {
+        message.reset();
+    }
+    return message;
+}
+}  // namespace
+
 void Protocol::AddTextFontCapabilities(cJSON* root) {
     auto capability = Assets::GetInstance().text_font_capability();
     cJSON* features = cJSON_GetObjectItem(root, "features");
@@ -64,64 +77,55 @@ void Protocol::SetError(const std::string& message, const std::string& detail) {
     SetError(message + "\n" + detail);
 }
 
+bool Protocol::SendJson(const cJSON* message) {
+    std::unique_ptr<char, decltype(&cJSON_free)> data(cJSON_PrintUnformatted(message), cJSON_free);
+    return data && SendText(data.get());
+}
+
 void Protocol::SendAbortSpeaking(AbortReason reason) {
-    std::string message = "{\"session_id\":\"" + session_id_ + "\",\"type\":\"abort\"";
-    if (reason == kAbortReasonWakeWordDetected) {
-        message += ",\"reason\":\"wake_word_detected\"";
+    const auto message = NewMessage("abort", &session_id_);
+    if (message && (reason != kAbortReasonWakeWordDetected ||
+                    cJSON_AddStringToObject(message.get(), "reason", "wake_word_detected"))) {
+        SendJson(message.get());
     }
-    message += "}";
-    SendText(message);
 }
 
 void Protocol::SendWakeWordDetected(const std::string& wake_word) {
-    std::string json = "{\"session_id\":\"" + session_id_ +
-                       "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" + wake_word +
-                       "\"}";
-    SendText(json);
+    const auto message = NewMessage("listen", &session_id_);
+    if (message && cJSON_AddStringToObject(message.get(), "state", "detect") &&
+        cJSON_AddStringToObject(message.get(), "text", wake_word.c_str())) {
+        SendJson(message.get());
+    }
 }
 
 void Protocol::SendStartListening(ListeningMode mode) {
-    std::string message = "{\"session_id\":\"" + session_id_ + "\"";
-    message += ",\"type\":\"listen\",\"state\":\"start\"";
-    if (mode == kListeningModeRealtime) {
-        message += ",\"mode\":\"realtime\"";
-    } else if (mode == kListeningModeAutoStop) {
-        message += ",\"mode\":\"auto\"";
-    } else {
-        message += ",\"mode\":\"manual\"";
+    const auto message = NewMessage("listen", &session_id_);
+    const char* mode_name = mode == kListeningModeRealtime ? "realtime" :
+                            mode == kListeningModeAutoStop ? "auto" : "manual";
+    if (message && cJSON_AddStringToObject(message.get(), "state", "start") &&
+        cJSON_AddStringToObject(message.get(), "mode", mode_name)) {
+        SendJson(message.get());
     }
-    message += "}";
-    SendText(message);
 }
 
 void Protocol::SendStopListening() {
-    std::string message =
-        "{\"session_id\":\"" + session_id_ + "\",\"type\":\"listen\",\"state\":\"stop\"}";
-    SendText(message);
+    const auto message = NewMessage("listen", &session_id_);
+    if (message && cJSON_AddStringToObject(message.get(), "state", "stop")) {
+        SendJson(message.get());
+    }
 }
 
 bool Protocol::SendAnnouncement(const std::string& kind, const std::string& text) {
-    cJSON* root = cJSON_CreateObject();
-    if (!root) return false;
-    const bool valid = cJSON_AddStringToObject(root, "type", "speak") &&
-                       cJSON_AddStringToObject(root, "kind", kind.c_str()) &&
-                       cJSON_AddStringToObject(root, "text", text.c_str());
-    if (!valid) {
-        cJSON_Delete(root);
-        return false;
-    }
-    char* data = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!data) return false;
-    const bool sent = SendText(data);
-    cJSON_free(data);
-    return sent;
+    const auto message = NewMessage("speak");
+    return message && cJSON_AddStringToObject(message.get(), "kind", kind.c_str()) &&
+           cJSON_AddStringToObject(message.get(), "text", text.c_str()) && SendJson(message.get());
 }
 
 void Protocol::SendMcpMessage(const std::string& payload) {
-    std::string message =
-        "{\"session_id\":\"" + session_id_ + "\",\"type\":\"mcp\",\"payload\":" + payload + "}";
-    SendText(message);
+    const auto message = NewMessage("mcp", &session_id_);
+    if (message && cJSON_AddRawToObject(message.get(), "payload", payload.c_str())) {
+        SendJson(message.get());
+    }
 }
 
 bool Protocol::IsTimeout() const {

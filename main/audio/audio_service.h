@@ -88,9 +88,9 @@ struct AudioServiceCallbacks {
     std::function<void(void)> on_playback_drained;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
     // Position of regular TTS audio actually submitted to the speaker, in milliseconds.
-    std::function<void(uint32_t played_ms)> on_speech_playback_progress;
+    std::function<void(uint32_t generation, uint32_t played_ms)> on_speech_playback_progress;
     // A new voiced region started after a sustained silence in the output PCM.
-    std::function<void(uint32_t played_ms)> on_speech_phrase_boundary;
+    std::function<void(uint32_t generation, uint32_t played_ms)> on_speech_phrase_boundary;
 };
 
 enum AudioTaskType {
@@ -130,7 +130,7 @@ public:
     ~AudioService();
 
     void Initialize(AudioCodec* codec);
-    void Start();
+    bool Start();
     void Stop();
     void EncodeWakeWord();
     std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
@@ -139,6 +139,7 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+    uint32_t PlaybackGeneration() const { return playback_generation_.load(); }
     void BeginPlaybackDiagnostics();
     PlaybackDiagnostics GetPlaybackDiagnostics();
     bool IsWakeWordRunning() const {
@@ -209,14 +210,13 @@ private:
     bool decode_in_flight_ = false;
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
-    uint32_t playback_generation_ = 0;
+    std::atomic<uint32_t> playback_generation_{0};
     uint32_t playback_diag_epoch_ = 0;
     PlaybackDiagnostics playback_diag_{};
-    std::atomic<uint64_t> speech_output_samples_{0};
-    // Only the output task mutates these pause-detection fields. Decoder reset
-    // requests a fresh detector state through an atomic generation counter.
-    std::atomic<uint32_t> speech_pause_reset_generation_{0};
+    uint64_t speech_output_samples_ = 0;  // guarded by audio_queue_mutex_
+    // Only the output task mutates these timeline fields.
     uint32_t speech_pause_seen_generation_ = 0;
+    uint32_t speech_last_progress_ms_ = 0;
     uint64_t speech_silence_samples_ = 0;
     uint64_t speech_last_pause_samples_ = 0;
     bool speech_has_voice_ = false;
@@ -242,7 +242,7 @@ private:
     void OpusCodecTask();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     bool InitializeAudioEngine();
-    void SetDecodeSampleRate(int sample_rate, int frame_duration);
+    bool SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
     bool IsPlaybackDrainedLocked() const;
     bool MarkPlaybackDrainedLocked();

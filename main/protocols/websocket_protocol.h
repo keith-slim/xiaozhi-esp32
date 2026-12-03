@@ -8,6 +8,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <atomic>
+#include <mutex>
 
 #define WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 
@@ -36,12 +37,15 @@ private:
     std::shared_ptr<std::atomic<bool>> intentional_close_;
     std::atomic<unsigned> websocket_generation_{0};
     std::atomic<unsigned> callback_generation_{0};
+    std::atomic<unsigned> ready_generation_{0};
+    std::mutex hello_mutex_;
     bool report_connect_errors_ = true;
     int version_ = 1;
 
     bool OpenAudioChannelInternal(bool report_errors);
 
-    void ParseServerHello(const cJSON* root);
+    void DiscardFailedAttempt(unsigned generation);
+    void ParseServerHello(const cJSON* root, unsigned generation);
     bool SendText(const std::string& text) override;
     std::string GetHelloMessage();
 };

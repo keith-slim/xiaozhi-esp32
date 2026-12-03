@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include "board.h"
+#include "opus_stream_format.h"
 #include "task_memory.h"
 #if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
 #include "audio_signal_stats.h"
@@ -150,7 +151,7 @@ void AudioService::Initialize(AudioCodec* codec) {
     esp_timer_create(&audio_power_timer_args, &audio_power_timer_);
 }
 
-void AudioService::Start() {
+bool AudioService::Start() {
     service_stopped_.store(false);
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                            AS_EVENT_AUDIO_PROCESSOR_RUNNING |
@@ -210,7 +211,7 @@ void AudioService::Start() {
     if (input_task_result != pdPASS || output_task_result != pdPASS) {
         ESP_LOGE(TAG, "Audio service startup aborted because a required task is unavailable");
         Stop();
-        return;
+        return false;
     }
 
     LogAudioMemory("before_opus_task");
@@ -228,13 +229,14 @@ void AudioService::Start() {
     if (stack_location == task_memory::StackLocation::Failed) {
         ESP_LOGE(TAG, "[STACK_DIAG] opus_codec task creation failed");
         Stop();
-        return;
+        return false;
     } else {
         ESP_LOGI(TAG, "[STACK_DIAG] opus_codec stack=%s bytes=%u",
                  stack_location == task_memory::StackLocation::Psram ? "PSRAM" : "INTERNAL",
                  opus_stack_bytes);
     }
     LogAudioMemory("after_opus_task");
+    return true;
 }
 
 void AudioService::Stop() {
@@ -247,6 +249,9 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        speech_output_samples_ = 0;
+        timestamp_queue_.clear();
+        audio_send_queue_.clear();
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -491,6 +496,7 @@ void AudioService::AudioOutputTask() {
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
         output_in_flight_ = true;
+        const uint32_t generation = playback_generation_.load();
         const uint32_t diag_epoch = playback_diag_epoch_;
         audio_queue_cv_.notify_all();
         lock.unlock();
@@ -511,28 +517,34 @@ void AudioService::AudioOutputTask() {
 
         // Use the PCM submitted to the speaker as the only subtitle clock.
         // Notifications have a separate non-zero playback_id.
-        if (task.playback_id == 0) {
-            const auto total_samples =
-                speech_output_samples_.fetch_add(task.pcm.size()) + task.pcm.size();
+        lock.lock();
+        uint64_t total_samples = 0;
+        if (generation == playback_generation_.load() && task.playback_id == 0) {
+            total_samples = (speech_output_samples_ += task.pcm.size());
+        }
+        lock.unlock();
+        if (total_samples != 0) {
+            if (speech_pause_seen_generation_ != generation) {
+                speech_pause_seen_generation_ = generation;
+                speech_last_progress_ms_ = 0;
+                speech_silence_samples_ = 0;
+                speech_last_pause_samples_ = 0;
+                speech_has_voice_ = false;
+            }
             const auto sample_rate = codec_->output_sample_rate();
             if (sample_rate > 0) {
                 const uint32_t played_ms =
                     static_cast<uint32_t>(total_samples * 1000 / sample_rate);
-                if (callbacks_.on_speech_playback_progress) {
-                    callbacks_.on_speech_playback_progress(played_ms);
+                if (callbacks_.on_speech_playback_progress &&
+                    (speech_last_progress_ms_ == 0 || played_ms - speech_last_progress_ms_ >= 180)) {
+                    speech_last_progress_ms_ = played_ms;
+                    callbacks_.on_speech_playback_progress(generation, played_ms);
                 }
 
                 // Detect a return to speech after >= 120 ms of low-energy PCM.
                 // This is a phrase-boundary *candidate*, not a guaranteed
                 // punctuation/word alignment. A single 10-ms window avoids
                 // treating a brief zero crossing as a pause.
-                const uint32_t generation = speech_pause_reset_generation_.load();
-                if (speech_pause_seen_generation_ != generation) {
-                    speech_pause_seen_generation_ = generation;
-                    speech_silence_samples_ = 0;
-                    speech_last_pause_samples_ = 0;
-                    speech_has_voice_ = false;
-                }
                 const size_t window = static_cast<size_t>(sample_rate / 100);
                 if (window != 0) {
                     uint64_t total_energy = 0;
@@ -558,7 +570,7 @@ void AudioService::AudioOutputTask() {
                                 callbacks_.on_speech_phrase_boundary) {
                                 speech_last_pause_samples_ = at_sample;
                                 callbacks_.on_speech_phrase_boundary(
-                                    static_cast<uint32_t>(at_sample * 1000 / sample_rate));
+                                    generation, static_cast<uint32_t>(at_sample * 1000 / sample_rate));
                             }
                             speech_has_voice_ = true;
                             speech_silence_samples_ = 0;
@@ -566,7 +578,8 @@ void AudioService::AudioOutputTask() {
                         pos = end;
                     }
 #if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
-                    if (stackchan_speech_pcm_average && !task.pcm.empty()) {
+                    if (stackchan_speech_pcm_average && !task.pcm.empty() &&
+                        generation == playback_generation_.load()) {
                         stackchan_speech_pcm_average(
                             static_cast<uint32_t>(total_energy / task.pcm.size()));
                     }
@@ -583,14 +596,15 @@ void AudioService::AudioOutputTask() {
         lock.lock();
 #if CONFIG_USE_SERVER_AEC
         /* Record the timestamp for server AEC */
-        if (task.timestamp > 0) {
+        if (generation == playback_generation_.load() && task.timestamp > 0) {
             if (timestamp_queue_.full()) {
                 timestamp_queue_.pop_front();
             }
             timestamp_queue_.push_back(task.timestamp);
         }
 #endif
-        if (diag_epoch == playback_diag_epoch_ && task.playback_id == 0) {
+        if (generation == playback_generation_.load() &&
+            diag_epoch == playback_diag_epoch_ && task.playback_id == 0) {
             ++playback_diag_.output;
             const auto duration = static_cast<uint32_t>(output_finished - output_started);
             if (duration > playback_diag_.output_max_us) playback_diag_.output_max_us = duration;
@@ -647,9 +661,8 @@ void AudioService::OpusCodecTask() {
             task.media_position_ms = packet->media_position_ms;
 
             const int64_t decode_started = esp_timer_get_time();
-            SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             bool decoded = false;
-            if (opus_decoder_ != nullptr) {
+            if (SetDecodeSampleRate(packet->sample_rate, packet->frame_duration)) {
                 task.pcm.resize(decoder_frame_size_);
                 esp_audio_dec_in_raw_t raw = {
                     .buffer = (uint8_t*)(packet->payload.data()),
@@ -787,45 +800,46 @@ void AudioService::OpusCodecTask() {
     ESP_LOGW(TAG, "Opus codec task stopped");
 }
 
-void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
-    if (decoder_sample_rate_ == sample_rate && decoder_duration_ms_ == frame_duration) {
-        return;
+bool AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
+    if (!IsOpusDecodeFormatSupported(sample_rate, frame_duration)) {
+        ESP_LOGW(TAG, "Unsupported audio format %d Hz / %d ms", sample_rate, frame_duration);
+        return false;
     }
-    std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+    if (opus_decoder_ != nullptr && decoder_sample_rate_ == sample_rate &&
+        decoder_duration_ms_ == frame_duration &&
+        (sample_rate == codec_->output_sample_rate() || output_resampler_ != nullptr)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> decoder_lock(decoder_mutex_);
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_close(opus_decoder_);
         opus_decoder_ = nullptr;
     }
-    // ResetDecoder() runs on the application task. Keep it from observing
-    // a half-reinitialized decoder during a stream sample-rate change.
-    esp_opus_dec_cfg_t opus_dec_cfg = OPUS_DEC_CFG(sample_rate, frame_duration);
-    auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
-    if (opus_decoder_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", ret);
-        return;
-    }
-    decoder_sample_rate_ = sample_rate;
-    decoder_duration_ms_ = frame_duration;
-    decoder_frame_size_ = decoder_sample_rate_ / 1000 * frame_duration;
-    decoder_lock.unlock();
-
-    auto codec = Board::GetInstance().GetAudioCodec();
-    // The old converter was retained when the next stream already matched
-    // the output rate. Release that unused working memory on every rate change.
     if (output_resampler_ != nullptr) {
         esp_ae_rate_cvt_close(output_resampler_);
         output_resampler_ = nullptr;
     }
-    if (decoder_sample_rate_ != codec->output_sample_rate()) {
-        ESP_LOGI(TAG, "Resampling audio from %d to %d", decoder_sample_rate_,
-                 codec->output_sample_rate());
+    // Release the old buffers before allocating new ones on RAM-constrained boards.
+    esp_opus_dec_cfg_t opus_dec_cfg = OPUS_DEC_CFG(sample_rate, frame_duration);
+    const auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
+    if (opus_decoder_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", ret);
+        return false;
+    }
+    if (sample_rate != codec_->output_sample_rate()) {
+        ESP_LOGI(TAG, "Resampling audio from %d to %d", sample_rate, codec_->output_sample_rate());
         esp_ae_rate_cvt_cfg_t output_resampler_cfg =
-            RATE_CVT_CFG(decoder_sample_rate_, codec->output_sample_rate(), ESP_AUDIO_MONO);
-        auto resampler_ret = esp_ae_rate_cvt_open(&output_resampler_cfg, &output_resampler_);
+            RATE_CVT_CFG(sample_rate, codec_->output_sample_rate(), ESP_AUDIO_MONO);
+        const auto resampler_ret = esp_ae_rate_cvt_open(&output_resampler_cfg, &output_resampler_);
         if (output_resampler_ == nullptr) {
             ESP_LOGE(TAG, "Failed to create output resampler, error code: %d", resampler_ret);
+            return false;
         }
     }
+    decoder_sample_rate_ = sample_rate;
+    decoder_duration_ms_ = frame_duration;
+    decoder_frame_size_ = sample_rate / 1000 * frame_duration;
+    return true;
 }
 
 void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm) {
@@ -1028,6 +1042,7 @@ void AudioService::EnableDeviceAec(bool enable) {
 void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
+    if (service_stopped_.load()) return;
     if (!codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -1078,12 +1093,11 @@ PlaybackDiagnostics AudioService::GetPlaybackDiagnostics() {
 }
 
 void AudioService::ResetDecoder() {
-    speech_output_samples_.store(0);
-    speech_pause_reset_generation_.fetch_add(1);
     bool notify_drained = false;
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        speech_output_samples_ = 0;
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {
             esp_opus_dec_reset(opus_decoder_);

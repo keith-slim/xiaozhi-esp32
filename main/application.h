@@ -40,6 +40,7 @@
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
+#define MAIN_EVENT_AUDIO_CHANNEL_CLOSED (1 << 15)
 
 enum AecMode {
     kAecOff,
@@ -190,7 +191,6 @@ private:
     std::string startup_wake_word_hint_message_;
     int64_t startup_hint_voice_wait_since_us_ = 0; // Main loop; bounded startup sound drain wait.
     AudioService audio_service_;
-    std::atomic<uint32_t> last_speech_subtitle_tick_ms_{0};
     bool quiet_end_pending_ = false; // main task only; current conversation
     bool tts_stop_pending_ = false;  // Stay in speaking state until actual queued PCM drains.
     unsigned normal_tts_generation_ = 0; // main task; explicit normal TTS start only
@@ -235,6 +235,14 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
+    struct AudioChannelClosure {
+        unsigned generation = 0;
+        bool reconnect = false;
+        bool pending = false;
+    };
+    AudioChannelClosure audio_channel_closure_;  // guarded by mutex_
+    unsigned unexpected_audio_loss_generation_ = 0;  // guarded by mutex_
+    bool activation_retry_pending_ = false;
     TaskHandle_t activation_task_handle_ = nullptr;
     bool (*local_network_service_starter_)() = nullptr;
     bool local_network_connected_ = false; // main event loop only
@@ -246,6 +254,7 @@ private:
 
     // Event handlers
     void HandleStateChangedEvent();
+    void HandleAudioChannelClosedEvent();
     void HandleToggleChatEvent();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();
@@ -259,6 +268,12 @@ private:
     void FinishAnnouncement(const char* result = "completed");
     void FinishConversationPlayback();
     void CloseQuietConversation();
+    struct AnnouncementDescriptor {
+        AnnouncementKind kind;
+        const char* tag;
+        bool quiet_background;
+    };
+    static const AnnouncementDescriptor kAnnouncements[];
     static bool IsQuietBackground(AnnouncementKind kind);
     static const char* AnnouncementTag(AnnouncementKind kind);
     void BeginWakeWordInvoke(const std::string& wake_word);

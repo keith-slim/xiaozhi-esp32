@@ -1,5 +1,6 @@
 #include "websocket_protocol.h"
 #include "application.h"
+#include "audio/opus_stream_format.h"
 #include "board.h"
 #include "settings.h"
 #if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
@@ -66,7 +67,7 @@ bool WebsocketProtocol::Start() {
 }
 
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
-    if (websocket_ == nullptr || !websocket_->IsConnected()) {
+    if (!IsAudioChannelOpened()) {
         return false;
     }
 
@@ -114,13 +115,18 @@ bool WebsocketProtocol::SendText(const std::string& text) {
 }
 
 bool WebsocketProtocol::IsAudioChannelOpened() const {
-    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+    const unsigned generation = ready_generation_.load();
+    return generation != 0 && generation == websocket_generation_.load() &&
+           websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
-    (void)send_goodbye;  // Websocket doesn't need to send goodbye message
-    if (intentional_close_) {
-        intentional_close_->store(true);
+    (void)send_goodbye;  // WebSocket disconnect delivers the regular close callback.
+    {
+        std::lock_guard<std::mutex> lock(hello_mutex_);
+        if (intentional_close_) intentional_close_->store(true);
+        ready_generation_.store(0);
+        xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
     }
     if (websocket_) {
         websocket_.reset();
@@ -148,13 +154,21 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     };
-    // Discard the previous transport before creating another one. Incrementing
-    // the generation makes late callbacks from the old socket harmless.
-    const unsigned generation = websocket_generation_.fetch_add(1) + 1;
-    if (intentional_close_) {
-        intentional_close_->store(true);
+    // Invalidate old hello metadata under the same lock that publishes it.
+    // Release the lock before destroying the old socket, which can join its reader.
+    unsigned generation;
+    {
+        std::lock_guard<std::mutex> lock(hello_mutex_);
+        generation = websocket_generation_.fetch_add(1) + 1;
+        ready_generation_.store(0);
+        xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
     }
+    if (intentional_close_) intentional_close_->store(true);
     websocket_.reset();
+    session_id_.clear();
+    server_sample_rate_ = 24000;
+    server_frame_duration_ = OPUS_FRAME_DURATION_MS;
+    last_incoming_time_us_.store(0);
     report_connect_errors_ = report_errors;
 
     Settings settings("websocket", false);
@@ -219,7 +233,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
     }
     log_connect_memory("headers_ready");
 
-    websocket_->OnData([this, generation, intentional_close, connection_started_us, first_frame = true](const char* data, size_t len, bool binary) mutable {
+    websocket_->OnData([this, generation, intentional_close, disconnect_notified, connection_started_us, first_frame = true](const char* data, size_t len, bool binary) mutable {
         if (generation != websocket_generation_.load()) return;
         if (first_frame) {
             first_frame = false;
@@ -244,6 +258,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
 #endif
         }
         if (binary) {
+            if (ready_generation_.load() != generation) return;
             if (on_incoming_audio_ != nullptr) {
                 // Validate the framing before constructing a PCM/Opus packet.
                 // A truncated WebSocket frame must never read beyond 'len'.
@@ -288,7 +303,9 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
             auto type = cJSON_GetObjectItem(root, "type");
             if (cJSON_IsString(type)) {
                 if (strcmp(type->valuestring, "hello") == 0) {
-                    ParseServerHello(root);
+                    if (!intentional_close->load() && !disconnect_notified->load()) {
+                        ParseServerHello(root, generation);
+                    }
                 } else if (strcmp(type->valuestring, "session") == 0) {
                     // Only the explicit server idle timeout is a normal end
                     // of conversation. Provider and network failures still
@@ -301,7 +318,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
                         ESP_LOGI(TAG, "Server ended idle session; returning to wake-word standby");
                     }
                 } else {
-                    if (on_incoming_json_ != nullptr) {
+                    if (ready_generation_.load() == generation && on_incoming_json_ != nullptr) {
                         callback_generation_.store(generation, std::memory_order_relaxed);
                         on_incoming_json_(root);
                     }
@@ -329,6 +346,15 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
         if (generation != websocket_generation_.load() || disconnect_notified->exchange(true)) {
             return;
         }
+        {
+            std::lock_guard<std::mutex> lock(hello_mutex_);
+            if (generation != websocket_generation_.load()) return;
+            unsigned expected = generation;
+            if (!ready_generation_.compare_exchange_strong(expected, 0)) {
+                // Early TCP loss also wakes the in-progress hello wait.
+                xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+            }
+        }
         const bool unexpected = !intentional_close->load();
         ESP_LOGI(TAG, "Websocket disconnected (%s)", unexpected ? "unexpected" : "requested");
         callback_generation_.store(generation, std::memory_order_relaxed);
@@ -351,6 +377,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
         if (report_errors) {
             SetError(Lang::Strings::SERVER_NOT_CONNECTED, url);
         }
+        DiscardFailedAttempt(generation);
         return false;
     }
 
@@ -363,6 +390,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
     if (message.empty() || !SendText(message)) {
         ESP_LOGE(TAG, "Failed to create or send websocket hello");
         log_connect_memory("hello_send_failed");
+        DiscardFailedAttempt(generation);
         return false;
     }
     ESP_LOGI(TAG, "[WS_TX_DIAG] hello bytes=%u send_us=%lu", (unsigned)message.size(),
@@ -374,12 +402,13 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
         xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE,
                             pdFALSE, pdMS_TO_TICKS(15000));
     log_connect_memory((bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) ? "hello_received" : "hello_timeout");
-    if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
+    if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) || !IsAudioChannelOpened()) {
         LogSocketUsage("hello_timeout");
         ESP_LOGE(TAG, "Failed to receive server hello");
         if (report_errors) {
             SetError(Lang::Strings::SERVER_TIMEOUT);
         }
+        DiscardFailedAttempt(generation);
         return false;
     }
 
@@ -444,7 +473,23 @@ std::string WebsocketProtocol::GetHelloMessage() {
     return message;
 }
 
-void WebsocketProtocol::ParseServerHello(const cJSON* root) {
+void WebsocketProtocol::DiscardFailedAttempt(unsigned generation) {
+    {
+        std::lock_guard<std::mutex> lock(hello_mutex_);
+        if (websocket_generation_.load() != generation) return;
+        websocket_generation_.fetch_add(1);
+        ready_generation_.store(0);
+        xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+    }
+    CloseAudioChannel(false);
+}
+
+void WebsocketProtocol::ParseServerHello(const cJSON* root, unsigned generation) {
+    std::lock_guard<std::mutex> lock(hello_mutex_);
+    if (websocket_generation_.load() != generation || ready_generation_.load() == generation ||
+        !intentional_close_ || intentional_close_->load()) {
+        return;
+    }
     auto transport = cJSON_GetObjectItem(root, "transport");
     if (!cJSON_IsString(transport)) {
         ESP_LOGE(TAG, "Missing or non-string transport in server hello");
@@ -455,23 +500,33 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
         return;
     }
 
+    int sample_rate = server_sample_rate_;
+    int frame_duration = server_frame_duration_;
+    auto audio_params = cJSON_GetObjectItem(root, "audio_params");
+    if (audio_params != nullptr) {
+        if (!cJSON_IsObject(audio_params)) return;
+        auto rate = cJSON_GetObjectItem(audio_params, "sample_rate");
+        auto duration = cJSON_GetObjectItem(audio_params, "frame_duration");
+        if ((rate && (!cJSON_IsNumber(rate) || rate->valuedouble != rate->valueint)) ||
+            (duration && (!cJSON_IsNumber(duration) || duration->valuedouble != duration->valueint))) {
+            ESP_LOGW(TAG, "Ignoring invalid server hello audio format");
+            return;
+        }
+        if (rate) sample_rate = rate->valueint;
+        if (duration) frame_duration = duration->valueint;
+    }
+    if (!IsOpusDecodeFormatSupported(sample_rate, frame_duration)) {
+        ESP_LOGW(TAG, "Ignoring unsupported server audio format %d Hz / %d ms", sample_rate, frame_duration);
+        return;
+    }
+
     auto session_id = cJSON_GetObjectItem(root, "session_id");
     if (cJSON_IsString(session_id)) {
         session_id_ = session_id->valuestring;
         ESP_LOGI(TAG, "Session ID: %s", session_id_.c_str());
     }
-
-    auto audio_params = cJSON_GetObjectItem(root, "audio_params");
-    if (cJSON_IsObject(audio_params)) {
-        auto sample_rate = cJSON_GetObjectItem(audio_params, "sample_rate");
-        if (cJSON_IsNumber(sample_rate)) {
-            server_sample_rate_ = sample_rate->valueint;
-        }
-        auto frame_duration = cJSON_GetObjectItem(audio_params, "frame_duration");
-        if (cJSON_IsNumber(frame_duration)) {
-            server_frame_duration_ = frame_duration->valueint;
-        }
-    }
-
+    server_sample_rate_ = sample_rate;
+    server_frame_duration_ = frame_duration;
+    ready_generation_.store(generation);
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
 }

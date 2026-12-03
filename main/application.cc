@@ -126,7 +126,10 @@ void Application::Initialize() {
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
     LogMemorySnapshot("after_audio_init");
-    audio_service_.Start();
+    if (!audio_service_.Start()) {
+        SetLastErrorMessage("Audio service startup failed");
+        xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+    }
     LogMemorySnapshot("after_audio_tasks");
     ESP_LOGI(TAG, "After board/audio init");
     SystemInfo::PrintHeapStats();
@@ -147,22 +150,21 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
-    callbacks.on_speech_playback_progress = [this](uint32_t played_ms) {
+    callbacks.on_speech_playback_progress = [this](uint32_t generation, uint32_t played_ms) {
         if (GetDeviceState() != kDeviceStateSpeaking) return;
-        const uint32_t previous = last_speech_subtitle_tick_ms_.load();
-        if (played_ms < previous || (played_ms - previous < 180 && previous != 0)) return;
-        last_speech_subtitle_tick_ms_.store(played_ms);
-        Schedule([this, played_ms]() {
-            if (GetDeviceState() == kDeviceStateSpeaking) {
+        Schedule([this, generation, played_ms]() {
+            if (GetDeviceState() == kDeviceStateSpeaking &&
+                audio_service_.PlaybackGeneration() == generation) {
                 const auto elapsed = std::to_string(played_ms);
                 Board::GetInstance().GetDisplay()->SetChatMessage("assistant_tick", elapsed.c_str());
             }
         });
     };
-    callbacks.on_speech_phrase_boundary = [this](uint32_t played_ms) {
+    callbacks.on_speech_phrase_boundary = [this](uint32_t generation, uint32_t played_ms) {
         if (GetDeviceState() != kDeviceStateSpeaking) return;
-        Schedule([this, played_ms]() {
-            if (GetDeviceState() != kDeviceStateSpeaking) return;
+        Schedule([this, generation, played_ms]() {
+            if (GetDeviceState() != kDeviceStateSpeaking ||
+                audio_service_.PlaybackGeneration() != generation) return;
             const auto elapsed = std::to_string(played_ms);
             Board::GetInstance().GetDisplay()->SetChatMessage("assistant_pause", elapsed.c_str());
         });
@@ -269,7 +271,8 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
+        MAIN_EVENT_AUDIO_CHANNEL_CLOSED;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -372,7 +375,14 @@ void Application::Run() {
             }
         }
 
+        if (bits & MAIN_EVENT_AUDIO_CHANNEL_CLOSED) {
+            HandleAudioChannelClosedEvent();
+        }
+
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+            if (activation_retry_pending_ && local_network_connected_) {
+                HandleNetworkConnectedEvent();
+            }
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -458,15 +468,16 @@ void Application::HandleNetworkConnectedEvent() {
     TryStartLocalNetworkService();
     auto state = GetDeviceState();
 
-    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-        // Network is ready, start activation
+    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
+        (state == kDeviceStateActivating && activation_retry_pending_)) {
+        // Allocate the activation task or retry on the next clock tick.
         SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
             ESP_LOGW(TAG, "Activation task already running");
             return;
         }
 
-        xTaskCreate(
+        const auto created = xTaskCreate(
             [](void* arg) {
                 Application* app = static_cast<Application*>(arg);
                 app->ActivationTask();
@@ -474,6 +485,11 @@ void Application::HandleNetworkConnectedEvent() {
                 vTaskDelete(NULL);
             },
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
+        activation_retry_pending_ = created != pdPASS;
+        if (activation_retry_pending_) {
+            activation_task_handle_ = nullptr;
+            ESP_LOGE(TAG, "Activation task allocation failed; retrying on the next clock tick");
+        }
     }
 
     // Update the status bar immediately to show the network state
@@ -743,18 +759,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
     if (is_websocket_protocol_) {
         protocol_->OnDisconnected([this]() {
             const DeviceState lost_state = GetDeviceState();
+            if (lost_state != kDeviceStateListening && lost_state != kDeviceStateSpeaking) return;
             const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
-            Schedule([this, lost_state, generation]() {
-                if (!is_websocket_protocol_ || !protocol_ ||
-                    protocol_->connection_generation() != generation ||
-                    (lost_state != kDeviceStateListening && lost_state != kDeviceStateSpeaking)) {
-                    return;
-                }
-                auto_reconnect_pending_ = true;
-                auto_reconnect_attempts_ = 0;
-                auto_reconnect_due_us_ = esp_timer_get_time() + 2000000;
-                ESP_LOGW(TAG, "Unexpected WebSocket loss while chatting; reconnect scheduled in 2 seconds");
-            });
+            std::lock_guard<std::mutex> lock(mutex_);
+            unexpected_audio_loss_generation_ = generation;
         });
     }
     protocol_->OnConnected([this]() { Schedule([this]() { DismissAlert(); }); });
@@ -797,33 +805,16 @@ void Application::InitializeProtocol(bool use_mqtt) {
             unsigned expected = generation;
             remote_mcp_generation_.compare_exchange_strong(expected, 0);
         }
-        Schedule([this, generation]() {
-            if (protocol_ && protocol_->connection_generation() != generation) {
-                ESP_LOGI(TAG, "Ignoring close callback from websocket generation %u", generation);
-                return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool reconnect = is_websocket_protocol_ && generation != 0 &&
+                                   unexpected_audio_loss_generation_ == generation;
+            if (!audio_channel_closure_.pending || generation >= audio_channel_closure_.generation) {
+                audio_channel_closure_ = {generation, reconnect, true};
             }
-            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-            ReportTtsDiagnostics("transport_closed", true);
-            normal_tts_generation_ = 0;
-            tts_remark_session_.clear();
-            if (GetDeviceState() == kDeviceStateSpeaking) ClearConversationRemark();
-            ClearPendingTtsAudio();
-            // Preserve ordering with queued TTS stop/playback events. Clearing
-            // the flag on the network callback thread could re-enable listening.
-            const AnnouncementKind interrupted = announcement_kind_.exchange(AnnouncementKind::None);
-            if (interrupted != AnnouncementKind::None) {
-                ESP_LOGW(TAG, "[SPEECH] kind=%s phase=transport_closed", AnnouncementTag(interrupted));
-                announcement_started_us_ = 0;
-                tts_stop_pending_ = false;
-                announcement_subtitles_linger_ = true;
-            }
-            auto display = Board::GetInstance().GetDisplay();
-            if (!announcement_subtitles_linger_) display->SetChatMessage("system", "");
-            SetDeviceState(kDeviceStateIdle);
-            // A prior socket close may be delivered after the queued UI
-            // events. Resume the wake-word only from the clock tick, after
-            // all old transport callbacks have settled.
-        });
+            if (unexpected_audio_loss_generation_ == generation) unexpected_audio_loss_generation_ = 0;
+        }
+        xEventGroupSetBits(event_group_, MAIN_EVENT_AUDIO_CHANNEL_CLOSED);
     });
 
     protocol_->OnIncomingJson([this, display](const cJSON* root) {
@@ -934,7 +925,6 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     tts_remark_session_.clear();
                     aborted_ = false;
                     tts_stop_pending_ = false;
-                    last_speech_subtitle_tick_ms_.store(0);
                     ActivateTtsPlayback();
                 }, true)) {
                     ReportTtsDiagnostics("schedule_failed", true);
@@ -1077,6 +1067,43 @@ void Application::InitializeProtocol(bool use_mqtt) {
     });
 
     protocol_->Start();
+}
+
+void Application::HandleAudioChannelClosedEvent() {
+    AudioChannelClosure closure;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closure = audio_channel_closure_;
+        audio_channel_closure_ = {};
+    }
+    if (!closure.pending || !protocol_ || protocol_->connection_generation() != closure.generation) return;
+    if (closure.reconnect) {
+        auto_reconnect_pending_ = true;
+        auto_reconnect_attempts_ = 0;
+        auto_reconnect_due_us_ = esp_timer_get_time() + 2000000;
+        ESP_LOGW(TAG, "Unexpected WebSocket loss while chatting; reconnect scheduled in 2 seconds");
+    }
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    ReportTtsDiagnostics("transport_closed", true);
+    normal_tts_generation_ = 0;
+    tts_remark_session_.clear();
+    if (GetDeviceState() == kDeviceStateSpeaking) ClearConversationRemark();
+    ClearPendingTtsAudio();
+    // Preserve ordering with queued TTS stop/playback events. Clearing
+    // the flag on the network callback thread could re-enable listening.
+    const AnnouncementKind interrupted = announcement_kind_.exchange(AnnouncementKind::None);
+    if (interrupted != AnnouncementKind::None) {
+        ESP_LOGW(TAG, "[SPEECH] kind=%s phase=transport_closed", AnnouncementTag(interrupted));
+        announcement_started_us_ = 0;
+        tts_stop_pending_ = false;
+        announcement_subtitles_linger_ = true;
+    }
+    auto display = Board::GetInstance().GetDisplay();
+    if (!announcement_subtitles_linger_) display->SetChatMessage("system", "");
+    SetDeviceState(kDeviceStateIdle);
+    // A prior socket close may be delivered after the queued UI
+    // events. Resume the wake-word only from the clock tick, after
+    // all old transport callbacks have settled.
 }
 
 void Application::Alert(const char* status, const char* message, const char* emotion,
@@ -1652,26 +1679,30 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
 }
 
 
+const Application::AnnouncementDescriptor Application::kAnnouncements[] = {
+    {AnnouncementKind::Touch, "touch", false},
+    {AnnouncementKind::Test, "test", false},
+    {AnnouncementKind::Startup, "startup", false},
+    {AnnouncementKind::Morning, "morning", false},
+    {AnnouncementKind::Bedtime, "bedtime", false},
+    {AnnouncementKind::WakeWord, "wake_word", false},
+    {AnnouncementKind::Timer, "timer", true},
+    {AnnouncementKind::Snore, "snore", true},
+    {AnnouncementKind::SleepTalk, "sleep_talk", true},
+    {AnnouncementKind::DreamRemark, "dream_remark", true},
+    {AnnouncementKind::Monologue, "monologue", true},
+    {AnnouncementKind::LowBattery, "low_battery", false},
+    {AnnouncementKind::DrowsyReply, "drowsy_reply", true},
+    {AnnouncementKind::ConversationRemark, "conversation_remark", true},
+    {AnnouncementKind::InterruptReply, "interrupt_reply", false},
+};
+
 const char* Application::AnnouncementTag(AnnouncementKind kind) {
-    switch (kind) {
-    case AnnouncementKind::Touch: return "touch";
-    case AnnouncementKind::Test: return "test";
-    case AnnouncementKind::Startup: return "startup";
-    case AnnouncementKind::Morning: return "morning";
-    case AnnouncementKind::Bedtime: return "bedtime";
-    case AnnouncementKind::WakeWord: return "wake_word";
-    case AnnouncementKind::Timer: return "timer";
-    case AnnouncementKind::Snore: return "snore";
-    case AnnouncementKind::SleepTalk: return "sleep_talk";
-    case AnnouncementKind::DreamRemark: return "dream_remark";
-    case AnnouncementKind::Monologue:
-    case AnnouncementKind::MonologueTest: return "monologue";
-    case AnnouncementKind::LowBattery: return "low_battery";
-    case AnnouncementKind::DrowsyReply: return "drowsy_reply";
-    case AnnouncementKind::ConversationRemark: return "conversation_remark";
-    case AnnouncementKind::InterruptReply: return "interrupt_reply";
-    default: return "none";
+    if (kind == AnnouncementKind::MonologueTest) kind = AnnouncementKind::Monologue;
+    for (const auto& entry : kAnnouncements) {
+        if (entry.kind == kind) return entry.tag;
     }
+    return "none";
 }
 
 bool Application::SetLowBatteryMode(bool active) {
@@ -1730,26 +1761,20 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         return false;
     }
 
-    const bool low_battery = std::strcmp(kind, "low_battery") == 0;
+    AnnouncementKind requested = AnnouncementKind::None;
+    for (const auto& entry : kAnnouncements) {
+        if (std::strcmp(kind, entry.tag) == 0) {
+            requested = entry.kind;
+            break;
+        }
+    }
+    if (requested == AnnouncementKind::None) return false;
+    const bool low_battery = requested == AnnouncementKind::LowBattery;
     if (low_battery_mode_.load() != low_battery ||
         (low_battery && !low_battery_prepared_.load())) return false;
-    AnnouncementKind requested = AnnouncementKind::None;
-    if (low_battery) requested = AnnouncementKind::LowBattery;
-    else if (std::strcmp(kind, "touch") == 0) requested = AnnouncementKind::Touch;
-    else if (std::strcmp(kind, "test") == 0) requested = AnnouncementKind::Test;
-    else if (std::strcmp(kind, "startup") == 0) requested = AnnouncementKind::Startup;
-    else if (std::strcmp(kind, "morning") == 0) requested = AnnouncementKind::Morning;
-    else if (std::strcmp(kind, "bedtime") == 0) requested = AnnouncementKind::Bedtime;
-    else if (std::strcmp(kind, "wake_word") == 0) requested = AnnouncementKind::WakeWord;
-    else if (std::strcmp(kind, "timer") == 0) requested = AnnouncementKind::Timer;
-    else if (std::strcmp(kind, "snore") == 0) requested = AnnouncementKind::Snore;
-    else if (std::strcmp(kind, "sleep_talk") == 0) requested = AnnouncementKind::SleepTalk;
-    else if (std::strcmp(kind, "dream_remark") == 0) requested = AnnouncementKind::DreamRemark;
-    else if (std::strcmp(kind, "drowsy_reply") == 0) requested = AnnouncementKind::DrowsyReply;
-    else if (std::strcmp(kind, "conversation_remark") == 0) requested = AnnouncementKind::ConversationRemark;
-    else if (std::strcmp(kind, "interrupt_reply") == 0) requested = AnnouncementKind::InterruptReply;
-    else if (std::strcmp(kind, "monologue") == 0) requested = manual ? AnnouncementKind::MonologueTest : AnnouncementKind::Monologue;
-    else return false;
+    if (requested == AnnouncementKind::Monologue && manual) {
+        requested = AnnouncementKind::MonologueTest;
+    }
 
     // One atomic admission operation protects every standalone speech source.
     AnnouncementKind expected = AnnouncementKind::None;
@@ -1830,10 +1855,10 @@ uint8_t Application::ActiveSleepAnnouncement() const {
 }
 
 bool Application::IsQuietBackground(AnnouncementKind kind) {
-    return kind == AnnouncementKind::Snore || kind == AnnouncementKind::SleepTalk ||
-           kind == AnnouncementKind::DreamRemark || kind == AnnouncementKind::Monologue ||
-           kind == AnnouncementKind::ConversationRemark || kind == AnnouncementKind::DrowsyReply ||
-           kind == AnnouncementKind::Timer;
+    for (const auto& entry : kAnnouncements) {
+        if (entry.kind == kind) return entry.quiet_background;
+    }
+    return false;
 }
 
 void Application::CloseQuietConversation() {
@@ -1858,8 +1883,16 @@ void Application::FinishConversationPlayback() {
     if (quiet_end_pending_) {
         CloseQuietConversation();
     } else {
-        SetDeviceState(listening_mode_ == kListeningModeManualStop
-                           ? kDeviceStateIdle : kDeviceStateListening);
+        const bool notify_realtime = is_websocket_protocol_ && protocol_ &&
+                                     listening_mode_ == kListeningModeRealtime &&
+                                     audio_service_.IsAudioProcessorRunning();
+        if (SetDeviceState(listening_mode_ == kListeningModeManualStop
+                               ? kDeviceStateIdle : kDeviceStateListening) &&
+            notify_realtime && protocol_->IsAudioChannelOpened()) {
+            // The active realtime processor bypasses StartListeningAudio()
+            // on entry to Listening, so acknowledge playback without resetting it.
+            protocol_->SendStartListening(listening_mode_);
+        }
     }
 }
 
@@ -2164,7 +2197,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         // Upgrade failed, restart audio service and continue running
         ESP_LOGE(TAG,
                  "Firmware upgrade failed, restarting audio service and continuing operation...");
-        audio_service_.Start();                              // Restart audio service
+        if (!audio_service_.Start()) {
+            ESP_LOGE(TAG, "Could not restart audio service after the firmware upgrade failed");
+        }
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);  // Restore power save level
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel",
               Lang::Sounds::OGG_EXCLAMATION);

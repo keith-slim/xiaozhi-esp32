@@ -22,6 +22,9 @@ public:
     bool OpenAudioChannel() override;
     // Automatic recovery does not raise a user-facing error for each retry.
     bool ReconnectAudioChannel();
+    bool OpenForWakeReply(const std::atomic<bool>& cancel);
+    // Called on the application task, before preparing a separate speech-only socket.
+    bool HasTransport() const { return websocket_ != nullptr; }
     void CloseAudioChannel(bool send_goodbye = true) override;
     bool IsAudioChannelOpened() const override;
     unsigned connection_generation() const override {
@@ -42,12 +45,12 @@ private:
     bool report_connect_errors_ = true;
     int version_ = 1;
 
-    bool OpenAudioChannelInternal(bool report_errors);
+    bool OpenAudioChannelInternal(bool report_errors, const std::atomic<bool>* cancel = nullptr);
 
     void DiscardFailedAttempt(unsigned generation);
     void ParseServerHello(const cJSON* root, unsigned generation);
     bool SendText(const std::string& text) override;
-    std::string GetHelloMessage();
+    std::string GetHelloMessage(bool speech_only = false);
 };
 
 #endif

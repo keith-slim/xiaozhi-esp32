@@ -19,6 +19,7 @@
 #include "protocol.h"
 #include "ota.h"
 #include "audio_service.h"
+#include "audio/wake_reply_cache.h"
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "conversation_remark_gate.h"
@@ -41,6 +42,7 @@
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
 #define MAIN_EVENT_AUDIO_CHANNEL_CLOSED (1 << 15)
+#define MAIN_EVENT_WAKE_REPLY_READY      (1 << 16)
 
 enum AecMode {
     kAecOff,
@@ -53,7 +55,7 @@ class Application {
     // and its origin. No separate startup lifecycle/lock is required.
     enum class AnnouncementKind : uint8_t {
         None, Touch, Test, Startup, Morning, Bedtime, WakeWord, Timer, Snore, SleepTalk,
-        DreamRemark, Monologue, MonologueTest, LowBattery, DrowsyReply, ConversationRemark, InterruptReply
+        DreamRemark, Monologue, MonologueTest, LowBattery, DrowsyReply, ConversationRemark, InterruptReply, WakeReply
     };
 
 public:
@@ -150,6 +152,8 @@ public:
     void SetWakeWordAnnouncementProvider(std::function<std::string()> provider) {
         wake_word_announcement_provider_ = std::move(provider);
     }
+    void ConfigureWakeReply(const char* text) { wake_reply_cache_.Configure(text); }
+    bool IsWakeReplyPreparationActive() const { return wake_reply_cache_.Busy(); }
     void CancelSleepAnnouncement(); // Never interrupts an ordinary conversation.
     uint8_t ActiveSleepAnnouncement() const; // 0=none, 1=snore, 2=sleep talk; only during TTS.
     // Match S3: dream speech does not need real-world clock or weather facts.
@@ -215,6 +219,15 @@ private:
     int64_t announcement_started_us_ = 0; // main task only, bounded timeout
     bool announcement_subtitles_linger_ = false; // main task only
     std::function<std::string()> wake_word_announcement_provider_;
+    wake_reply::Cache wake_reply_cache_;
+    std::mutex wake_reply_admission_mutex_;
+    enum class DeferredWakeReplyAction { None, Detected, Toggle, Start, Invoke };
+    std::atomic<DeferredWakeReplyAction> deferred_wake_reply_action_{DeferredWakeReplyAction::None};
+    std::string deferred_wake_reply_word_;
+    void TickWakeReplyPreparation();
+    void ResumeWakeReplyDeferred();
+    bool DeferForWakeReply(DeferredWakeReplyAction action);
+    bool PlayWakeReply(const std::string& wake_word);
     std::string wake_word_after_announcement_; // Main-task only, resumed after socket close.
     std::atomic<bool> wake_word_handoff_pending_{false}; // Also observed by the perception worker.
     std::string pending_wake_word_greeting_; // Used when wake word interrupts standalone speech.
@@ -276,8 +289,8 @@ private:
     static const AnnouncementDescriptor kAnnouncements[];
     static bool IsQuietBackground(AnnouncementKind kind);
     static const char* AnnouncementTag(AnnouncementKind kind);
-    void BeginWakeWordInvoke(const std::string& wake_word);
-    void ContinueWakeWordInvoke(const std::string& wake_word);
+    void BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
+    void ContinueWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();

@@ -142,7 +142,12 @@ bool WebsocketProtocol::ReconnectAudioChannel() {
     return OpenAudioChannelInternal(false);
 }
 
-bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
+bool WebsocketProtocol::OpenForWakeReply(const std::atomic<bool>& cancel) {
+    return OpenAudioChannelInternal(false, &cancel);
+}
+
+bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return false;
     const int64_t connection_started_us = esp_timer_get_time();
     // Diagnostics only: never modify allocation, socket, or timeout behavior.
     const auto log_connect_memory = [connection_started_us](const char* phase) {
@@ -385,7 +390,11 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
     LogSocketUsage("websocket_connected");
 
     // Send hello message to describe the client
-    auto message = GetHelloMessage();
+    if (cancel && cancel->load()) {
+        DiscardFailedAttempt(generation);
+        return false;
+    }
+    auto message = GetHelloMessage(cancel != nullptr);
     const int64_t hello_send_started_us = esp_timer_get_time();
     if (message.empty() || !SendText(message)) {
         ESP_LOGE(TAG, "Failed to create or send websocket hello");
@@ -398,9 +407,22 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
     log_connect_memory("hello_sent");
 
     // Wait for server hello
-    EventBits_t bits =
-        xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE,
-                            pdFALSE, pdMS_TO_TICKS(15000));
+    EventBits_t bits = 0;
+    if (!cancel) {
+        bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT,
+                                  pdTRUE, pdFALSE, pdMS_TO_TICKS(15000));
+    } else {
+        const int64_t deadline = esp_timer_get_time() + 15000000LL;
+        while (!cancel->load() && esp_timer_get_time() < deadline) {
+            bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT,
+                                       pdTRUE, pdFALSE, pdMS_TO_TICKS(50) + 1);
+            if (bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) break;
+        }
+        if (cancel->load()) {
+            DiscardFailedAttempt(generation);
+            return false;
+        }
+    }
     log_connect_memory((bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) ? "hello_received" : "hello_timeout");
     if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) || !IsAudioChannelOpened()) {
         LogSocketUsage("hello_timeout");
@@ -421,7 +443,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors) {
     return true;
 }
 
-std::string WebsocketProtocol::GetHelloMessage() {
+std::string WebsocketProtocol::GetHelloMessage(bool speech_only) {
     // keys: message type, version, audio_params (format, sample_rate, channels)
     cJSON* root = cJSON_CreateObject();
     if (!root) return {};
@@ -442,7 +464,7 @@ std::string WebsocketProtocol::GetHelloMessage() {
         return {};
     }
 #endif
-    if (!cJSON_AddBoolToObject(features, "mcp", true) ||
+    if (!cJSON_AddBoolToObject(features, "mcp", !speech_only) ||
         !cJSON_AddItemToObject(root, "features", features)) {
         cJSON_Delete(features);
         cJSON_Delete(root);

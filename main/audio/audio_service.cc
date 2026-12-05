@@ -255,6 +255,8 @@ void AudioService::Stop() {
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
+        wake_reply_pcm_.reset();
+        wake_reply_offset_ = 0;
         audio_testing_queue_.clear();
         notify_drained = MarkPlaybackDrainedLocked();
         audio_queue_cv_.notify_all();
@@ -488,13 +490,27 @@ void AudioService::AudioOutputTask() {
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
         audio_queue_cv_.wait(
-            lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
+            lock, [this]() { return wake_reply_pcm_ || !audio_playback_queue_.empty() || service_stopped_.load(); });
         if (service_stopped_.load()) {
             break;
         }
 
-        auto task = std::move(audio_playback_queue_.front());
-        audio_playback_queue_.pop_front();
+        AudioTask task;
+        if (wake_reply_pcm_) {
+            task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+            const size_t count = std::min<size_t>(wake_reply::Rate * OPUS_FRAME_DURATION_MS / 1000,
+                wake_reply_pcm_->count - wake_reply_offset_);
+            const auto* first = wake_reply_pcm_->data + wake_reply_offset_;
+            task.pcm.assign(first, first + count);
+            wake_reply_offset_ += count;
+            if (wake_reply_offset_ == wake_reply_pcm_->count) {
+                wake_reply_pcm_.reset();
+                wake_reply_offset_ = 0;
+            }
+        } else {
+            task = std::move(audio_playback_queue_.front());
+            audio_playback_queue_.pop_front();
+        }
         output_in_flight_ = true;
         const uint32_t generation = playback_generation_.load();
         const uint32_t diag_epoch = playback_diag_epoch_;
@@ -1106,6 +1122,8 @@ void AudioService::ResetDecoder() {
         timestamp_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
+        wake_reply_pcm_.reset();
+        wake_reply_offset_ = 0;
         audio_testing_queue_.clear();
         notify_drained = MarkPlaybackDrainedLocked();
         audio_queue_cv_.notify_all();
@@ -1115,8 +1133,22 @@ void AudioService::ResetDecoder() {
     }
 }
 
+bool AudioService::PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!pcm || !pcm->data || !pcm->count || pcm->count > wake_reply::MaxSamples ||
+        !codec_ || codec_->output_sample_rate() != wake_reply::Rate ||
+        service_stopped_.load() || !IsPlaybackDrainedLocked()) return false;
+    ++playback_generation_;
+    speech_output_samples_ = 0;
+    wake_reply_pcm_ = std::move(pcm);
+    wake_reply_offset_ = 0;
+    playback_drained_notified_ = false;
+    audio_queue_cv_.notify_all();
+    return true;
+}
+
 bool AudioService::IsPlaybackDrainedLocked() const {
-    return audio_decode_queue_.empty() && audio_playback_queue_.empty() && !decode_in_flight_ &&
+    return !wake_reply_pcm_ && audio_decode_queue_.empty() && audio_playback_queue_.empty() && !decode_in_flight_ &&
            !output_in_flight_;
 }
 

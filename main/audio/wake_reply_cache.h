@@ -33,18 +33,26 @@ public:
     void Configure(const char* text);
     // Only the application idle transport admission gate may start this job.
     bool Start(std::function<void()> done);
+    // SD persistence is independent of transport/PCM admission. Start only
+    // from the idle gate; a write already in progress must finish safely.
+    bool StartSave();
     bool Busy() const { return busy_.load(); }
+    bool Saving() const { return saving_.load(); }
     void Cancel() { cancel_.store(true); }
     Ready Snapshot();
 private:
     void Run();
+    void RunSave();
     bool Generate(const std::string& text, Pcm& pcm);
     std::mutex mutex_;
     std::string text_, job_text_;
     uint32_t revision_ = 1, job_revision_ = 0;
     bool attempted_ = false;
+    bool save_pending_ = false;
+    uint32_t save_revision_ = 0;
+    int64_t save_not_before_us_ = 0;
     Ready ready_;
     std::function<void()> done_;
-    std::atomic<bool> busy_{false}, cancel_{false};
+    std::atomic<bool> busy_{false}, saving_{false}, cancel_{false};
 };
 } // namespace wake_reply

@@ -17,7 +17,11 @@ extern "C" bool stackchan_wake_reply_save(
     const char*, const wake_reply::Pcm&) __attribute__((weak));
 
 namespace wake_reply {
-namespace { constexpr char TAG[] = "WakeReply"; }
+namespace {
+constexpr char TAG[] = "WakeReply";
+constexpr int64_t kSaveDelayUs = 5000000;
+constexpr int64_t kSaveRetryUs = 30000000;
+}
 Pcm::~Pcm() { heap_caps_free(data); }
 bool Pcm::Reserve(size_t samples) {
     if (!samples || samples > MaxSamples) return false;
@@ -45,6 +49,8 @@ void Cache::Configure(const char* text) {
         text_ = value;
         ++revision_;
         attempted_ = false;
+        save_pending_ = false;
+        save_not_before_us_ = 0;
         ready_ = {};
         Cancel();
     } else if (!ready_.pcm && !Busy()) {
@@ -57,7 +63,7 @@ Ready Cache::Snapshot() {
 }
 bool Cache::Start(std::function<void()> done) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (Busy() || attempted_ || text_.empty() || ready_.pcm ||
+    if (Busy() || Saving() || attempted_ || text_.empty() || ready_.pcm ||
         !stackchan_wake_reply_load || !stackchan_wake_reply_save) return false;
     attempted_ = true;
     job_text_ = text_;
@@ -65,7 +71,7 @@ bool Cache::Start(std::function<void()> done) {
     done_ = std::move(done);
     cancel_.store(false);
     busy_.store(true);
-    // Temporary worker: NVS reads and removable FAT writes, no flash writes.
+    // Temporary worker: NVS reads, SD reads and speech generation.
     const auto result = task_memory::CreatePreferPsram<Cache, &Cache::Run>(
         "wake_reply", 24 * 1024, this, 3, nullptr, true);
     if (result == task_memory::StackLocation::Failed) {
@@ -90,10 +96,11 @@ void Cache::Run() {
     if (!cancel_.load()) {
         const auto loaded = stackchan_wake_reply_load(text.c_str(), *audio);
         if (loaded == LoadResult::Found) result = "loaded";
-        else if (loaded == LoadResult::Missing && !cancel_.load()) {
+        else if (!cancel_.load()) {
+            // A missing/unavailable SD must not prevent a RAM-only reply.
+            // Never append to a previously loaded or partially read clip.
             audio = std::make_shared<Pcm>();
-            if (Generate(text, *audio) && !cancel_.load() &&
-                stackchan_wake_reply_save(text.c_str(), *audio)) result = "saved";
+            if (Generate(text, *audio) && !cancel_.load()) result = "generated";
         }
     }
     std::function<void()> done;
@@ -101,8 +108,11 @@ void Cache::Run() {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool canceled = cancel_.load() || revision != revision_;
         if (!canceled && (std::strcmp(result, "loaded") == 0 ||
-                          std::strcmp(result, "saved") == 0)) ready_ = {text, audio};
-        else if (canceled) result = "canceled";
+                          std::strcmp(result, "generated") == 0)) {
+            ready_ = {text, audio};
+            save_pending_ = std::strcmp(result, "generated") == 0;
+            save_not_before_us_ = save_pending_ ? esp_timer_get_time() + kSaveDelayUs : 0;
+        } else if (canceled) result = "canceled";
         ESP_LOGI(TAG, "[WAKE_REPLY] phase=%s samples=%u", result,
                  static_cast<unsigned>(audio->count));
         audio.reset();
@@ -110,6 +120,58 @@ void Cache::Run() {
         busy_.store(false);
     }
     if (done) done();
+}
+
+bool Cache::StartSave() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (Busy() || Saving() || !save_pending_ || !ready_.pcm ||
+        !stackchan_wake_reply_save || esp_timer_get_time() < save_not_before_us_) return false;
+    save_revision_ = revision_;
+    cancel_.store(false);
+    saving_.store(true);
+    const auto result = task_memory::CreatePreferPsram<Cache, &Cache::RunSave>(
+        "wake_reply_sd", 24 * 1024, this, 3, nullptr, true);
+    if (result == task_memory::StackLocation::Failed) {
+        saving_.store(false);
+        save_not_before_us_ = esp_timer_get_time() + kSaveRetryUs;
+        ESP_LOGW(TAG, "[WAKE_REPLY] phase=save_failed reason=task");
+        return false;
+    }
+    return true;
+}
+
+void Cache::RunSave() {
+    Ready clip;
+    uint32_t revision;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        revision = save_revision_;
+        if (revision == revision_ && save_pending_ && !cancel_.load()) clip = ready_;
+    }
+    // The immutable PSRAM clip can be played while this worker writes it.
+    // Cancellation is checked before entering the SD transaction, never
+    // halfway through a verified staged replacement.
+    const bool writing = clip.pcm && !cancel_.load();
+    bool saved = false;
+    if (writing) {
+        ESP_LOGI(TAG, "[WAKE_REPLY] phase=save_started samples=%u",
+                 static_cast<unsigned>(clip.pcm->count));
+        saved = stackchan_wake_reply_save(clip.text.c_str(), *clip.pcm);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool current = revision == revision_;
+        if (current) {
+            if (saved) save_pending_ = false;
+            save_not_before_us_ = save_pending_ ? esp_timer_get_time() +
+                (writing ? kSaveRetryUs : kSaveDelayUs) : 0;
+        }
+        ESP_LOGI(TAG, "[WAKE_REPLY] phase=%s samples=%u%s",
+                 saved ? "saved" : writing ? "save_failed" : "save_deferred",
+                 clip.pcm ? static_cast<unsigned>(clip.pcm->count) : 0U,
+                 current ? "" : " superseded=1");
+        saving_.store(false);
+    }
 }
 
 bool Cache::Generate(const std::string& text, Pcm& pcm) {

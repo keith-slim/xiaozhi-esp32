@@ -1392,7 +1392,11 @@ void Application::HandleWakeWordDetectedEvent() {
 }
 
 bool Application::DeferForWakeReply(DeferredWakeReplyAction action) {
-    if (!wake_reply_cache_.Busy()) return false;
+    // Cancel a pending SD job, but never wait for an in-progress save.
+    if (!wake_reply_cache_.Busy()) {
+        if (wake_reply_cache_.Saving()) wake_reply_cache_.Cancel();
+        return false;
+    }
     wake_reply_cache_.Cancel();
     auto_reconnect_pending_ = false;
     deferred_wake_reply_action_.store(action);
@@ -1432,6 +1436,7 @@ void Application::TickWakeReplyPreparation() {
         !audio_service_.IsPlaybackIdle()) return;
     std::lock_guard<std::mutex> admission(wake_reply_admission_mutex_);
     if (IsAnnouncementActive()) return;
+    if (wake_reply_cache_.StartSave()) return;
     wake_reply_cache_.Start([this]() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_REPLY_READY);
     });
@@ -1932,6 +1937,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
     // One atomic admission operation protects every standalone speech source.
     AnnouncementKind expected = AnnouncementKind::None;
     if (!announcement_kind_.compare_exchange_strong(expected, requested)) return false;
+    if (wake_reply_cache_.Saving()) wake_reply_cache_.Cancel();
     ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued transport=ws12800", kind);
 
     if (!Schedule([this, requested, kind = std::string(kind), message = std::string(text)]() {
@@ -2431,7 +2437,7 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
-    if (wake_reply_cache_.Busy()) return false;
+    if (wake_reply_cache_.Busy() || wake_reply_cache_.Saving()) return false;
     if (GetDeviceState() != kDeviceStateIdle) {
         return false;
     }

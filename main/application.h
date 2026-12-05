@@ -55,7 +55,7 @@ class Application {
     // and its origin. No separate startup lifecycle/lock is required.
     enum class AnnouncementKind : uint8_t {
         None, Touch, Test, Startup, Morning, Bedtime, WakeWord, Timer, Snore, SleepTalk,
-        DreamRemark, Monologue, MonologueTest, LowBattery, DrowsyReply, ConversationRemark, InterruptReply, WakeReply
+        DreamRemark, Monologue, MonologueTest, LowBattery, DrowsyReply, ConversationRemark, InterruptReply, WakeReply, WeatherChange
     };
 
 public:
@@ -213,6 +213,9 @@ private:
         uint32_t pending_peak = 0, rx_gap_max_ms = 0, callback_max_us = 0, lock_max_us = 0;
     } tts_diag_;
     std::atomic<AnnouncementKind> announcement_kind_{AnnouncementKind::None};
+    // Local log identity only; the weather utterance still uses server monologue.
+    std::atomic<unsigned> weather_log_generation_{0};
+    const char* AnnouncementLogTag(const char* server_kind) const;
     std::atomic<bool> low_battery_mode_{false};
     std::atomic<unsigned> remote_mcp_generation_{0}; // current open WebSocket only
     std::atomic<bool> low_battery_prepared_{false};

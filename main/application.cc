@@ -326,6 +326,7 @@ void Application::Run() {
                             auto word = std::move(wake_word_after_announcement_);
                             wake_word_after_announcement_.clear();
                             wake_word_handoff_pending_ = false;
+                            ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=handoff_to_listening");
                             BeginWakeWordInvoke(word, true);
                         }
                     } else if (IsAnnouncementActive()) FinishAnnouncement();
@@ -449,11 +450,19 @@ void Application::Run() {
 
             if (GetDeviceState() == kDeviceStateSpeaking) ReportTtsDiagnostics("stall");
 
-            // Print debug info every 10 seconds
+            // Keep memory-low-watermark diagnostics without repeating identical
+            // healthy heap reports every ten seconds on the StackChan console.
             if (clock_ticks_ % 10 == 0) {
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+                static size_t last_reported_min = std::numeric_limits<size_t>::max();
+                const size_t minimum = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+                if (minimum < last_reported_min) {
+                    last_reported_min = minimum;
+                    SystemInfo::PrintHeapStats();
+                }
+#else
                 SystemInfo::PrintHeapStats();
-                // SystemInfo::PrintTaskList();
-                // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
+#endif
             }
         }
         if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
@@ -893,8 +902,8 @@ void Application::InitializeProtocol(bool use_mqtt) {
                 const char* phase = strcmp(state->valuestring, "completed") == 0 ?
                     "server_stream_completed" : state->valuestring;
                 ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s session=%s",
-                         cJSON_IsString(kind) ? kind->valuestring :
-                           AnnouncementTag(announcement_kind_.load()),
+                         AnnouncementLogTag(cJSON_IsString(kind) ? kind->valuestring :
+                           AnnouncementTag(announcement_kind_.load())),
                          phase, protocol_ ? protocol_->session_id().c_str() : "");
                 if (strcmp(state->valuestring, "error") == 0 || strcmp(state->valuestring, "skipped") == 0) {
                     auto message = cJSON_GetObjectItem(root, "message");
@@ -931,7 +940,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
             if (strcmp(state->valuestring, "start") == 0 ||
                 strcmp(state->valuestring, "stop") == 0) {
                 ESP_LOGI(TAG, "[SPEECH] kind=%s phase=tts_%s transport=ws12800",
-                         kind_tag, state->valuestring);
+                         AnnouncementLogTag(kind_tag), state->valuestring);
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 const bool normal = cJSON_IsString(speech_kind) &&
@@ -951,7 +960,11 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     ReportPlaybackQueueOverflow();
                 }
             } else if (strcmp(state->valuestring, "stop") == 0) {
+                // The final PCM drain report contains the same cumulative
+                // counters; retain interim stall/error diagnostics separately.
+#if !CONFIG_BOARD_TYPE_STACKCHAN && !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
                 ReportTtsDiagnostics("tts_stop");
+#endif
                 const auto remark = cJSON_GetObjectItem(root, "remark_session");
                 const bool normal = cJSON_IsString(speech_kind) &&
                     strcmp(speech_kind->valuestring, "conversation") == 0;
@@ -990,7 +1003,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                         glyphs.clear();
                     }
-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    if (std::strcmp(AnnouncementLogTag("monologue"), "weather_change") == 0)
+                        ESP_LOGI(TAG, "[SPEECH] kind=weather_change phase=subtitle text=%s", text->valuestring);
+                    else
+                        ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
@@ -1303,7 +1319,7 @@ void Application::HandleWakeWordDetectedEvent() {
 
     const auto active_kind = announcement_kind_.load();
     const bool interrupting_monologue = active_kind == AnnouncementKind::Monologue ||
-        active_kind == AnnouncementKind::ConversationRemark;
+        active_kind == AnnouncementKind::WeatherChange || active_kind == AnnouncementKind::ConversationRemark;
     if (interrupting_monologue || active_kind == AnnouncementKind::DrowsyReply) {
         pending_wake_word_greeting_kind_ = "interrupt_reply";
         pending_wake_word_greeting_ = interrupting_monologue && state == kDeviceStateSpeaking
@@ -1444,6 +1460,7 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
     tts_stop_pending_ = true;
     ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued transport=local");
     if (!SetDeviceState(kDeviceStateSpeaking)) {
+        ESP_LOGW(TAG, "[SPEECH] kind=wake_reply phase=canceled_state_changed");
         audio_service_.ResetDecoder();
         announcement_kind_.store(AnnouncementKind::None);
         wake_word_handoff_pending_ = false;
@@ -1808,6 +1825,7 @@ const Application::AnnouncementDescriptor Application::kAnnouncements[] = {
     {AnnouncementKind::SleepTalk, "sleep_talk", true},
     {AnnouncementKind::DreamRemark, "dream_remark", true},
     {AnnouncementKind::Monologue, "monologue", true},
+    {AnnouncementKind::WeatherChange, "weather_change", true},
     {AnnouncementKind::LowBattery, "low_battery", false},
     {AnnouncementKind::DrowsyReply, "drowsy_reply", true},
     {AnnouncementKind::ConversationRemark, "conversation_remark", true},
@@ -1821,6 +1839,14 @@ const char* Application::AnnouncementTag(AnnouncementKind kind) {
         if (entry.kind == kind) return entry.tag;
     }
     return "none";
+}
+
+const char* Application::AnnouncementLogTag(const char* server_kind) const {
+    if (std::strcmp(server_kind, "monologue") != 0) return server_kind;
+    const auto generation = weather_log_generation_.load();
+    return (announcement_kind_.load() == AnnouncementKind::WeatherChange ||
+            (generation && protocol_ && protocol_->callback_generation() == generation))
+        ? "weather_change" : server_kind;
 }
 
 bool Application::SetLowBatteryMode(bool active) {
@@ -1916,6 +1942,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         }
         if (!protocol_ || !is_websocket_protocol_ || GetDeviceState() != kDeviceStateIdle ||
             !SetDeviceState(kDeviceStateConnecting)) {
+            ESP_LOGW(TAG, "[SPEECH] kind=%s phase=canceled_state_changed", kind.c_str());
             announcement_kind_.store(AnnouncementKind::None);
             return;
         }
@@ -1932,12 +1959,18 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
             }
             if (!protocol_ ||
                 GetDeviceState() != kDeviceStateConnecting) {
+                ESP_LOGW(TAG, "[SPEECH] kind=%s phase=canceled_state_changed", kind.c_str());
                 announcement_kind_.store(AnnouncementKind::None);
                 return;
             }
             LogMemorySnapshot("before_announcement_ws");
-            if ((!protocol_->IsAudioChannelOpened() && !protocol_->OpenAudioChannel()) ||
-                !protocol_->SendAnnouncement(kind, message)) {
+            const bool opened = protocol_->IsAudioChannelOpened() || protocol_->OpenAudioChannel();
+            if (opened) {
+                weather_log_generation_.store(requested == AnnouncementKind::WeatherChange
+                    ? protocol_->connection_generation() : 0);
+            }
+            if (!opened || !protocol_->SendAnnouncement(
+                    requested == AnnouncementKind::WeatherChange ? "monologue" : kind, message)) {
                 LogMemorySnapshot("announcement_ws_failed");
                 ESP_LOGW(TAG, "[SPEECH] kind=%s phase=send_failed transport=ws12800", kind.c_str());
                 FinishAnnouncement("send_failed");
@@ -1949,7 +1982,8 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         })) FinishAnnouncement("queue_failed");
     })) {
         auto expected_kind = requested;
-        announcement_kind_.compare_exchange_strong(expected_kind, AnnouncementKind::None);
+        if (announcement_kind_.compare_exchange_strong(expected_kind, AnnouncementKind::None))
+            ESP_LOGW(TAG, "[SPEECH] kind=%s phase=queue_failed", kind);
         return false;
     }
     return true;

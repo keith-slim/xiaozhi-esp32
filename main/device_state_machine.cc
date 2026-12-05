@@ -110,7 +110,8 @@ bool DeviceStateMachine::CanTransitionTo(DeviceState target) const {
     return IsValidTransition(current_state_.load(), target);
 }
 
-bool DeviceStateMachine::TransitionTo(DeviceState new_state, bool allow_announcement_speech) {
+bool DeviceStateMachine::TransitionTo(DeviceState new_state, bool allow_announcement_speech,
+                                      bool allow_local_reply_handoff) {
     DeviceState old_state = current_state_.load();
     
     // No-op if already in the target state
@@ -123,8 +124,12 @@ bool DeviceStateMachine::TransitionTo(DeviceState new_state, bool allow_announce
     const bool announcement_start = allow_announcement_speech &&
         old_state == kDeviceStateConnecting && new_state == kDeviceStateSpeaking;
 
+    // Only a drained local wake reply can connect from speaking. Ordinary
+    // speech still cannot jump to CONNECTING.
+    const bool local_reply_handoff = allow_local_reply_handoff &&
+        old_state == kDeviceStateSpeaking && new_state == kDeviceStateConnecting;
     // Validate transition
-    if (!announcement_start && !IsValidTransition(old_state, new_state)) {
+    if (!announcement_start && !local_reply_handoff && !IsValidTransition(old_state, new_state)) {
         ESP_LOGW(TAG, "Invalid state transition: %s -> %s",
                  GetStateName(old_state), GetStateName(new_state));
         return false;

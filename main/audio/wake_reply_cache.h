@@ -32,6 +32,8 @@ class Cache {
 public:
     void Configure(const char* text, bool explicit_save = false);
     const char* Status();
+    bool ExplicitPreparation();
+    void SetWaitingStatus(const char* status);
     // Only the application idle transport admission gate may start this job.
     bool Start(std::function<void()> done);
     // SD persistence is independent of transport/PCM admission. Start only

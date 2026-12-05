@@ -30,6 +30,7 @@
 #define TAG "Application"
 
 extern "C" bool stackchan_wake_reply_prepare_allowed() __attribute__((weak));
+extern "C" bool stackchan_wake_reply_manual_prepare_allowed() __attribute__((weak));
 extern "C" bool stackchan_wake_reply_play_allowed() __attribute__((weak));
 
 // Diagnostic-only: internal heap, largest contiguous allocation and PSRAM.
@@ -82,6 +83,10 @@ Application::~Application() {
 }
 
 bool Application::SetDeviceState(DeviceState state) {
+    return SetDeviceStateInternal(state, false);
+}
+
+bool Application::SetDeviceStateInternal(DeviceState state, bool local_reply_handoff) {
     // A text-only WebSocket announcement goes directly from CONNECTING to
     // SPEAKING. Permit that one transition without entering LISTENING or
     // enabling the microphone; ordinary conversations retain strict rules.
@@ -89,7 +94,7 @@ bool Application::SetDeviceState(DeviceState state) {
         state == kDeviceStateSpeaking && IsAnnouncementActive();
     const auto previous = GetDeviceState();
     const bool announcement = IsAnnouncementActive();
-    if (!state_machine_.TransitionTo(state, standalone_speech)) return false;
+    if (!state_machine_.TransitionTo(state, standalone_speech, local_reply_handoff)) return false;
     if (previous != state) {
         std::lock_guard<std::mutex> lock(conversation_remark_mutex_);
         if (!announcement && (state == kDeviceStateConnecting ||
@@ -319,17 +324,7 @@ void Application::Run() {
                 if (tts_stop_pending_ && GetDeviceState() == kDeviceStateSpeaking) {
                     tts_stop_pending_ = false;
                     ESP_LOGI(TAG, "TTS playback drained; leaving speaking state");
-                    if (announcement_kind_.load() == AnnouncementKind::WakeReply) {
-                        FinishAnnouncement();
-                        if (wake_word_handoff_pending_ && GetDeviceState() == kDeviceStateIdle &&
-                            !low_battery_mode_.load()) {
-                            auto word = std::move(wake_word_after_announcement_);
-                            wake_word_after_announcement_.clear();
-                            wake_word_handoff_pending_ = false;
-                            ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=handoff_to_listening");
-                            BeginWakeWordInvoke(word, true);
-                        }
-                    } else if (IsAnnouncementActive()) FinishAnnouncement();
+                    if (IsAnnouncementActive()) FinishAnnouncement();
                     else FinishConversationPlayback();
                 }
             }
@@ -1424,23 +1419,45 @@ void Application::ResumeWakeReplyDeferred() {
 }
 
 void Application::TickWakeReplyPreparation() {
+    const bool manual = wake_reply_cache_.ExplicitPreparation();
+    const bool board_allowed = manual
+        ? (stackchan_wake_reply_manual_prepare_allowed && stackchan_wake_reply_manual_prepare_allowed())
+        : (stackchan_wake_reply_prepare_allowed && stackchan_wake_reply_prepare_allowed());
     if (wake_reply_cache_.Busy()) {
-        if (low_battery_mode_.load() || !local_network_connected_ ||
-            !stackchan_wake_reply_prepare_allowed || !stackchan_wake_reply_prepare_allowed())
+        if (low_battery_mode_.load() || !local_network_connected_ || !board_allowed)
             wake_reply_cache_.Cancel();
         return;
     }
-    if (!stackchan_wake_reply_prepare_allowed || !stackchan_wake_reply_prepare_allowed() ||
-        !startup_completed_ || pending_startup_wake_word_hint_ || !local_network_connected_ ||
-        low_battery_mode_.load() || !is_websocket_protocol_ || !protocol_ ||
-        auto_reconnect_pending_ || wake_word_handoff_pending_ ||
+    const auto waiting = [this](const char* status) {
+        wake_reply_cache_.SetWaitingStatus(status);
+    };
+    if (low_battery_mode_.load()) return waiting("waiting_power");
+    if (!startup_completed_ || pending_startup_wake_word_hint_)
+        return waiting("waiting_startup");
+    if (!local_network_connected_ || !is_websocket_protocol_ || !protocol_)
+        return waiting("waiting_network");
+    if (auto_reconnect_pending_ || wake_word_handoff_pending_ ||
         deferred_wake_reply_action_.load() != DeferredWakeReplyAction::None ||
-        GetDeviceState() != kDeviceStateIdle || HasLastErrorMessage() ||
-        static_cast<WebsocketProtocol*>(protocol_.get())->HasTransport() ||
-        !audio_service_.IsPlaybackIdle()) return;
+        GetDeviceState() != kDeviceStateIdle || IsAnnouncementActive())
+        return waiting("waiting_conversation");
+    if (!board_allowed) return waiting("waiting_mode");
+    // A previous error message is UI history, not an active conversation.
+    // Keep the original conservative rule for automatic boot preparation.
+    if (!manual && HasLastErrorMessage()) return waiting("waiting_error");
+    if (!audio_service_.IsPlaybackIdle() || notify_player_.IsBusy())
+        return waiting("waiting_audio");
     std::lock_guard<std::mutex> admission(wake_reply_admission_mutex_);
-    if (IsAnnouncementActive()) return;
-    if (wake_reply_cache_.StartSave()) return;
+    if (IsAnnouncementActive()) return waiting("waiting_conversation");
+    auto* ws = static_cast<WebsocketProtocol*>(protocol_.get());
+    if (ws->HasTransport()) {
+        // Remote EOF can leave a disconnected transport object attached.
+        // Only an explicit request may release it; never close a live socket.
+        if (!manual || ws->HasConnectedTransport()) return waiting("waiting_transport");
+        ws->CloseAudioChannel(false);
+    }
+    if (wake_reply_cache_.Saving()) return waiting("waiting_storage");
+    // Explicit generation takes priority over starting a deferred SD write.
+    if (!manual && wake_reply_cache_.StartSave()) return;
     wake_reply_cache_.Start([this]() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_REPLY_READY);
     });
@@ -1467,7 +1484,7 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
     wake_word_handoff_pending_ = true;
     announcement_started_us_ = esp_timer_get_time();
     tts_stop_pending_ = true;
-    ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued transport=local");
+    ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued transport=local text=%s", ready.text.c_str());
     if (!SetDeviceState(kDeviceStateSpeaking)) {
         ESP_LOGW(TAG, "[SPEECH] kind=wake_reply phase=canceled_state_changed");
         audio_service_.ResetDecoder();
@@ -1484,7 +1501,9 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup) {
     if (low_battery_mode_.load()) return;
-    // Must run in the main task with the device in idle state.
+    // Main task only: either a new idle wake or the drained local reply.
+    const bool local_reply_handoff = skip_popup && GetDeviceState() == kDeviceStateSpeaking &&
+        wake_word_handoff_pending_.load();
     // The encoder's PSRAM task stack (24 KiB for WakeNet) is only needed
     // when the captured wake-word audio is actually sent to the server.
 #if CONFIG_SEND_WAKE_WORD_DATA
@@ -1494,7 +1513,8 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_po
     // Always pass through the connecting state, even if the audio channel is
     // already opened. ContinueWakeWordInvoke() rejects any other state, so
     // skipping this transition would silently drop the wake word invocation.
-    if (!SetDeviceState(kDeviceStateConnecting)) {
+    if (!SetDeviceStateInternal(kDeviceStateConnecting, local_reply_handoff)) {
+        if (local_reply_handoff) SetDeviceState(kDeviceStateIdle);
         // Wake word detection was stopped by the detection itself; restore it
         // so the device does not become unresponsive to wake words.
         audio_service_.EnableWakeWordDetection(true);
@@ -1504,7 +1524,8 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_po
     if (!protocol_->IsAudioChannelOpened()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
-        Schedule([this, wake_word, skip_popup]() { ContinueWakeWordInvoke(wake_word, skip_popup); });
+        if (!Schedule([this, wake_word, skip_popup]() { ContinueWakeWordInvoke(wake_word, skip_popup); }) &&
+            local_reply_handoff) SetDeviceState(kDeviceStateIdle);
         return;
     }
     // Channel already opened, continue directly
@@ -1534,7 +1555,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, bool skip
     }
 
     auto_reconnect_pending_ = false;
-    ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
+    ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=wake_connected");
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
@@ -2009,7 +2030,19 @@ void Application::FinishAnnouncement(const char* result) {
         announcement_started_us_ = 0;
         tts_stop_pending_ = false;
         announcement_subtitles_linger_ = true;
-        if (GetDeviceState() != kDeviceStateIdle) SetDeviceState(kDeviceStateIdle);
+        const bool handoff = std::strcmp(result, "completed") == 0 &&
+            wake_word_handoff_pending_.load() && !low_battery_mode_.load() &&
+            GetDeviceState() == kDeviceStateSpeaking && protocol_;
+        if (handoff) {
+            auto word = std::move(wake_word_after_announcement_);
+            wake_word_after_announcement_.clear();
+            ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=handoff_to_listening");
+            BeginWakeWordInvoke(word, true);
+        } else {
+            wake_word_after_announcement_.clear();
+            if (GetDeviceState() != kDeviceStateIdle) SetDeviceState(kDeviceStateIdle);
+        }
+        wake_word_handoff_pending_ = false;
         return;
     }
     normal_tts_generation_ = 0;

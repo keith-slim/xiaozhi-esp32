@@ -164,6 +164,11 @@ public:
     // Match S3: dream speech does not need real-world clock or weather facts.
     bool IsSleepTalkAnnouncementPending() const { return announcement_kind_.load() == AnnouncementKind::SleepTalk; }
     bool IsAnnouncementActive() const { return announcement_kind_.load() != AnnouncementKind::None; }
+    // Local wake PCM is reserved internally but belongs to the conversation.
+    bool IsStandaloneSpeechActive() const {
+        const auto kind = announcement_kind_.load();
+        return kind != AnnouncementKind::None && kind != AnnouncementKind::WakeReply;
+    }
     // Consumes the one-shot authorization only when the scheduled remark is due.
     std::string TakeDueConversationRemark(bool eligible, bool quiet);
     bool IsWakeWordHandoffPending() const { return wake_word_handoff_pending_.load(); }
@@ -298,6 +303,7 @@ private:
     static bool IsQuietBackground(AnnouncementKind kind);
     static const char* AnnouncementTag(AnnouncementKind kind);
     void BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
+    bool SetDeviceStateInternal(DeviceState state, bool local_reply_handoff);
     void ContinueWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();

@@ -68,6 +68,14 @@ const char* Cache::Status() {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_;
 }
+bool Cache::ExplicitPreparation() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return Busy() ? job_force_generate_ : (force_generate_ && !attempted_ && !text_.empty() && !ready_.pcm);
+}
+void Cache::SetWaitingStatus(const char* status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!Busy() && !attempted_ && !text_.empty() && !ready_.pcm) status_ = status;
+}
 Ready Cache::Snapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
     return ready_;

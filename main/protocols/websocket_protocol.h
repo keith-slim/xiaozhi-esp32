@@ -25,6 +25,7 @@ public:
     bool OpenForWakeReply(const std::atomic<bool>& cancel);
     // Called on the application task, before preparing a separate speech-only socket.
     bool HasTransport() const { return websocket_ != nullptr; }
+    bool HasConnectedTransport() const { return websocket_ && websocket_->IsConnected(); }
     void CloseAudioChannel(bool send_goodbye = true) override;
     bool IsAudioChannelOpened() const override;
     unsigned connection_generation() const override {

@@ -50,7 +50,7 @@ private:
     void DiscardFailedAttempt(unsigned generation);
     void ParseServerHello(const cJSON* root, unsigned generation);
     bool SendText(const std::string& text) override;
-    std::string GetHelloMessage(bool speech_only = false);
+    std::string GetHelloMessage();
 };
 
 #endif

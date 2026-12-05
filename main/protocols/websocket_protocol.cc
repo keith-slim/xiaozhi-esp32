@@ -395,7 +395,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
         DiscardFailedAttempt(generation);
         return false;
     }
-    auto message = GetHelloMessage(cancel != nullptr);
+    auto message = GetHelloMessage();
     const int64_t hello_send_started_us = esp_timer_get_time();
     if (message.empty() || !SendText(message)) {
         ESP_LOGE(TAG, "Failed to create or send websocket hello");
@@ -444,7 +444,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
     return true;
 }
 
-std::string WebsocketProtocol::GetHelloMessage(bool speech_only) {
+std::string WebsocketProtocol::GetHelloMessage() {
     // keys: message type, version, audio_params (format, sample_rate, channels)
     cJSON* root = cJSON_CreateObject();
     if (!root) return {};
@@ -465,7 +465,7 @@ std::string WebsocketProtocol::GetHelloMessage(bool speech_only) {
         return {};
     }
 #endif
-    if (!cJSON_AddBoolToObject(features, "mcp", !speech_only) ||
+    if (!cJSON_AddBoolToObject(features, "mcp", true) ||
         !cJSON_AddItemToObject(root, "features", features)) {
         cJSON_Delete(features);
         cJSON_Delete(root);

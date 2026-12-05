@@ -3,6 +3,7 @@
 #include "opus_stream_format.h"
 #include "opus_frame_decoder.h"
 #include "speech_text.h"
+#include "mcp_server.h"
 #include "protocols/websocket_protocol.h"
 #include "task_memory.h"
 #include <algorithm>
@@ -187,6 +188,8 @@ bool Cache::Generate(const std::string& text, Pcm& pcm) {
     // A bounded queue separates TCP callbacks from this cancellable worker.
     std::mutex mutex;
     std::deque<std::unique_ptr<AudioStreamPacket>> packets;
+    // S3 handles discovery on the session owner, not on the receive task.
+    std::deque<CJsonUniquePtr> mcp_messages;
     bool started = false, stopped = false, failed = false, disconnected = false;
     WebsocketProtocol socket;
     socket.OnIncomingAudio([&](std::unique_ptr<AudioStreamPacket> packet) {
@@ -201,9 +204,22 @@ bool Cache::Generate(const std::string& text, Pcm& pcm) {
     });
     socket.OnIncomingJson([&](const cJSON* root) {
         auto* type = cJSON_GetObjectItem(root, "type");
-        auto* state = cJSON_GetObjectItem(root, "state");
-        if (!cJSON_IsString(type) || !cJSON_IsString(state)) return;
+        if (!cJSON_IsString(type)) return;
         std::lock_guard<std::mutex> lock(mutex);
+        if (cancel_.load() || failed) return;
+        if (std::strcmp(type->valuestring, "mcp") == 0) {
+            auto* payload = cJSON_GetObjectItem(root, "payload");
+            if (!cJSON_IsObject(payload)) return;
+            CJsonUniquePtr copy(cJSON_Duplicate(payload, true));
+            if (!copy || mcp_messages.size() >= 8) {
+                failed = true;
+                return;
+            }
+            mcp_messages.push_back(std::move(copy));
+            return;
+        }
+        auto* state = cJSON_GetObjectItem(root, "state");
+        if (!cJSON_IsString(state)) return;
         if (std::strcmp(type->valuestring, "tts") == 0) {
             if (std::strcmp(state->valuestring, "start") == 0) {
                 if (started) failed = true;
@@ -236,16 +252,38 @@ bool Cache::Generate(const std::string& text, Pcm& pcm) {
         const int64_t deadline = esp_timer_get_time() + 75000000LL;
         while (!cancel_.load() && esp_timer_get_time() < deadline) {
             std::unique_ptr<AudioStreamPacket> packet;
+            CJsonUniquePtr mcp;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (failed) break;
-                if (!packets.empty()) {
+                if (!mcp_messages.empty()) {
+                    mcp = std::move(mcp_messages.front());
+                    mcp_messages.pop_front();
+                } else if (!packets.empty()) {
                     packet = std::move(packets.front());
                     packets.pop_front();
                 } else if (stopped) {
                     ok = pcm.count != 0;
                     break;
                 } else if (disconnected) break;
+            }
+            if (mcp) {
+                // Discovery uses the real registered tool inventory, as in S3.
+                // Do not install camera credentials from this temporary socket.
+                auto* method = cJSON_GetObjectItem(mcp.get(), "method");
+                if (cJSON_IsString(method) &&
+                    std::strcmp(method->valuestring, "initialize") == 0) {
+                    auto* params = cJSON_GetObjectItem(mcp.get(), "params");
+                    if (cJSON_IsObject(params))
+                        cJSON_DeleteItemFromObject(params, "capabilities");
+                }
+                // DoToolCall checks this guard before executing or scheduling
+                // any tool, including user-only tools. Replies stay on this socket.
+                if (!cancel_.load()) McpServer::GetInstance().ParseMessage(mcp.get(),
+                    [&](const std::string& response) {
+                        if (!cancel_.load()) socket.SendMcpMessage(response);
+                    }, []() { return false; });
+                continue;
             }
             if (!packet) {
                 vTaskDelay(pdMS_TO_TICKS(10) + 1);

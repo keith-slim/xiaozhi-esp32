@@ -45,20 +45,28 @@ bool Pcm::Append(const int16_t* pcm, size_t samples) {
     count = needed;
     return true;
 }
-void Cache::Configure(const char* text) {
+void Cache::Configure(const char* text, bool explicit_save) {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string value = text && std::strlen(text) < TextBytes ? text : "";
     if (text_ != value) {
         text_ = value;
         ++revision_;
         attempted_ = false;
+        force_generate_ = explicit_save;
+        status_ = text_.empty() ? "disabled" : "waiting";
         save_pending_ = false;
         save_not_before_us_ = 0;
         ready_ = {};
         Cancel();
-    } else if (!ready_.pcm && !Busy()) {
+    } else if (!text_.empty() && !ready_.pcm && !Busy()) {
         attempted_ = false; // Same saved text permits one further failed attempt.
+        if (explicit_save) force_generate_ = true;
+        status_ = "waiting";
     }
+}
+const char* Cache::Status() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return status_;
 }
 Ready Cache::Snapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -71,6 +79,8 @@ bool Cache::Start(std::function<void()> done) {
     attempted_ = true;
     job_text_ = text_;
     job_revision_ = revision_;
+    job_force_generate_ = force_generate_;
+    status_ = "preparing";
     done_ = std::move(done);
     cancel_.store(false);
     busy_.store(true);
@@ -79,6 +89,7 @@ bool Cache::Start(std::function<void()> done) {
         "wake_reply", 24 * 1024, this, 3, nullptr, true);
     if (result == task_memory::StackLocation::Failed) {
         busy_.store(false);
+        status_ = "failed";
         done_ = {};
         ESP_LOGW(TAG, "[WAKE_REPLY] phase=failed reason=task");
         return false;
@@ -88,16 +99,21 @@ bool Cache::Start(std::function<void()> done) {
 void Cache::Run() {
     std::string text;
     uint32_t revision;
+    bool force_generate;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         text = job_text_;
         revision = job_revision_;
+        force_generate = job_force_generate_;
     }
     ESP_LOGI(TAG, "[WAKE_REPLY] phase=started");
     auto audio = std::make_shared<Pcm>();
     const char* result = "failed";
     if (!cancel_.load()) {
-        const auto loaded = stackchan_wake_reply_load(text.c_str(), *audio);
+        // An explicit changed/retried setting creates a new clip, even if
+        // the SD backup contains an older recording of the same phrase.
+        const auto loaded = force_generate ? LoadResult::Missing :
+            stackchan_wake_reply_load(text.c_str(), *audio);
         if (loaded == LoadResult::Found) result = "loaded";
         else if (!cancel_.load()) {
             // A missing/unavailable SD must not prevent a RAM-only reply.
@@ -113,9 +129,14 @@ void Cache::Run() {
         if (!canceled && (std::strcmp(result, "loaded") == 0 ||
                           std::strcmp(result, "generated") == 0)) {
             ready_ = {text, audio};
+            status_ = "ready";
+            force_generate_ = false;
             save_pending_ = std::strcmp(result, "generated") == 0;
             save_not_before_us_ = save_pending_ ? esp_timer_get_time() + kSaveDelayUs : 0;
         } else if (canceled) result = "canceled";
+        // Never overwrite the status of a newer saved phrase with a stale job.
+        if (revision == revision_ && !ready_.pcm)
+            status_ = canceled ? "canceled" : "failed";
         ESP_LOGI(TAG, "[WAKE_REPLY] phase=%s samples=%u", result,
                  static_cast<unsigned>(audio->count));
         audio.reset();

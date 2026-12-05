@@ -30,7 +30,8 @@ struct Ready {
 };
 class Cache {
 public:
-    void Configure(const char* text);
+    void Configure(const char* text, bool explicit_save = false);
+    const char* Status();
     // Only the application idle transport admission gate may start this job.
     bool Start(std::function<void()> done);
     // SD persistence is independent of transport/PCM admission. Start only
@@ -48,6 +49,8 @@ private:
     std::string text_, job_text_;
     uint32_t revision_ = 1, job_revision_ = 0;
     bool attempted_ = false;
+    bool force_generate_ = false, job_force_generate_ = false;
+    const char* status_ = "disabled";
     bool save_pending_ = false;
     uint32_t save_revision_ = 0;
     int64_t save_not_before_us_ = 0;

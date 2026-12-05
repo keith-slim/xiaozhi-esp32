@@ -470,7 +470,11 @@ void Application::Run() {
         }
         ShowStartupWakeWordHint();
         if (bits & (MAIN_EVENT_WAKE_REPLY_READY | MAIN_EVENT_CLOCK_TICK)) ResumeWakeReplyDeferred();
-        if (bits & MAIN_EVENT_CLOCK_TICK) TickWakeReplyPreparation();
+        // Save requests are dispatched immediately on the application owner.
+        // The same admission gate also retries pending requests when idle.
+        if (bits & (MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_WAKE_REPLY_READY |
+                    MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_AUDIO_CHANNEL_CLOSED))
+            TickWakeReplyPreparation();
     }
 }
 

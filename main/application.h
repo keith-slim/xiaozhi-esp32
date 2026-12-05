@@ -152,7 +152,12 @@ public:
     void SetWakeWordAnnouncementProvider(std::function<std::string()> provider) {
         wake_word_announcement_provider_ = std::move(provider);
     }
-    void ConfigureWakeReply(const char* text) { wake_reply_cache_.Configure(text); }
+    void ConfigureWakeReply(const char* text, bool explicit_save = false) {
+        wake_reply_cache_.Configure(text, explicit_save);
+        if (explicit_save && event_group_)
+            xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_REPLY_READY);
+    }
+    const char* WakeReplyStatus() { return wake_reply_cache_.Status(); }
     bool IsWakeReplyPreparationActive() const { return wake_reply_cache_.Busy(); }
     void CancelSleepAnnouncement(); // Never interrupts an ordinary conversation.
     uint8_t ActiveSleepAnnouncement() const; // 0=none, 1=snore, 2=sleep talk; only during TTS.

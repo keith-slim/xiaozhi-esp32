@@ -1,6 +1,8 @@
 #include "wake_reply_cache.h"
 #include "audio_service.h"
 #include "opus_stream_format.h"
+#include "opus_frame_decoder.h"
+#include "speech_text.h"
 #include "protocols/websocket_protocol.h"
 #include "task_memory.h"
 #include <algorithm>
@@ -175,8 +177,14 @@ void Cache::RunSave() {
 }
 
 bool Cache::Generate(const std::string& text, Pcm& pcm) {
-    // Existing WebSocket test utterance, with no microphone, speaker or MCP.
-    // A bounded queue separates the TCP callback from the decoder worker.
+    // S3 uses the original text for the cache key and only strips display
+    // decoration from the speech copy. Never alter the configured text.
+    char spoken[TextBytes] = {};
+    size_t written = 0;
+    if (speech_text::ForLiveAudio(text, spoken, sizeof(spoken), written) != speech_text::Result::Ok ||
+        !written || pcm.count != 0) return false;
+    // Reuse ordinary WebSocket framing and the shared Opus decoder routine.
+    // A bounded queue separates TCP callbacks from this cancellable worker.
     std::mutex mutex;
     std::deque<std::unique_ptr<AudioStreamPacket>> packets;
     bool started = false, stopped = false, failed = false, disconnected = false;
@@ -215,18 +223,16 @@ bool Cache::Generate(const std::string& text, Pcm& pcm) {
     if (cancel_.load() || !socket.OpenForWakeReply(cancel_) || cancel_.load()) return false;
     const int duration = socket.server_frame_duration();
     if (socket.server_sample_rate() != Rate || !IsOpusDecodeFormatSupported(Rate, duration)) return false;
-    esp_opus_dec_cfg_t config = {
-        .sample_rate = Rate, .channel = ESP_AUDIO_MONO,
-        .frame_duration = static_cast<esp_opus_dec_frame_duration_t>(AS_OPUS_GET_FRAME_DRU_ENUM(duration)),
-        .self_delimited = false,
-    };
     void* decoder = nullptr;
-    if (esp_opus_dec_open(&config, sizeof(config), &decoder) != ESP_AUDIO_ERR_OK || !decoder) return false;
+    if (OpenOpusFrameDecoder(Rate, duration, &decoder) != ESP_AUDIO_ERR_OK || !decoder) {
+        if (decoder) esp_opus_dec_close(decoder);
+        return false;
+    }
     const size_t frame_samples = Rate * duration / 1000;
     auto* decoded = static_cast<int16_t*>(heap_caps_malloc(frame_samples * sizeof(int16_t),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     bool ok = false;
-    if (decoded && !cancel_.load() && socket.SendAnnouncement("test", text)) {
+    if (decoded && !cancel_.load() && socket.SendAnnouncement("test", spoken)) {
         const int64_t deadline = esp_timer_get_time() + 75000000LL;
         while (!cancel_.load() && esp_timer_get_time() < deadline) {
             std::unique_ptr<AudioStreamPacket> packet;
@@ -246,21 +252,14 @@ bool Cache::Generate(const std::string& text, Pcm& pcm) {
                 continue;
             }
             if (packet->frame_duration != duration) break;
-            esp_audio_dec_in_raw_t raw = {
-                .buffer = packet->payload.data(),
-                .len = static_cast<uint32_t>(packet->payload.size()),
-                .consumed = 0, .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
-            };
-            esp_audio_dec_out_frame_t out = {
-                .buffer = reinterpret_cast<uint8_t*>(decoded),
-                .len = static_cast<uint32_t>(frame_samples * sizeof(int16_t)),
-                .decoded_size = 0,
-            };
-            esp_audio_dec_info_t info = {};
-            if (esp_opus_dec_decode(decoder, &raw, &out, &info) != ESP_AUDIO_ERR_OK ||
-                out.decoded_size == 0 || out.decoded_size > frame_samples * sizeof(int16_t) ||
-                out.decoded_size % sizeof(int16_t) ||
-                !pcm.Append(decoded, out.decoded_size / sizeof(int16_t))) break;
+            size_t samples = 0;
+            int error = 0;
+            if (!DecodeOpusFrame(decoder, packet->payload.data(), packet->payload.size(),
+                                 decoded, frame_samples, samples, error) ||
+                !pcm.Append(decoded, samples)) {
+                ESP_LOGW(TAG, "Wake reply PCM decode/append failed: %d", error);
+                break;
+            }
         }
     }
     socket.CloseAudioChannel();

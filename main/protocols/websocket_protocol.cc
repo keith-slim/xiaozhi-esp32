@@ -217,7 +217,8 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
     // Supply cached context before the server discovers MCP tools and opens
     // Gemini Live. The handshake is shared by conversation and
     // standalone speech; never make a network request on this transport path.
-    if (stackchan_ws_environment_context &&
+    // Wake-reply preparation is a fixed utterance, not a conversation.
+    if (!cancel && stackchan_ws_environment_context &&
         !Application::GetInstance().IsSleepTalkAnnouncementPending()) {
         constexpr size_t kContextCapacity = 1200;
         char* encoded_context = static_cast<char*>(heap_caps_calloc(
@@ -232,7 +233,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
     }
     // Context is evaluated afresh for every WebSocket connection (normal
     // conversation and each standalone speech event share this path).
-    if (stackchan_wake_groggy_active && stackchan_wake_groggy_active()) {
+    if (!cancel && stackchan_wake_groggy_active && stackchan_wake_groggy_active()) {
         websocket_->SetHeader("X-StackChan-Wake-Groggy", "1");
         ESP_LOGI(TAG, "[SPEECH] wake_groggy=1");
     }

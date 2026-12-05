@@ -1,6 +1,7 @@
 #include "audio_service.h"
 #include "board.h"
 #include "opus_stream_format.h"
+#include "opus_frame_decoder.h"
 #include "task_memory.h"
 #if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
 #include "audio_signal_stats.h"
@@ -21,14 +22,6 @@ extern "C" void stackchan_speech_pcm_average(uint32_t average) __attribute__((we
         .src_rate = (uint32_t)(_src_rate), .dest_rate = (uint32_t)(_dest_rate),              \
         .channel = (uint8_t)(_channel), .bits_per_sample = ESP_AUDIO_BIT16, .complexity = 2, \
         .perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED,                                        \
-    }
-
-#define OPUS_DEC_CFG(_sample_rate, _frame_duration_ms)                                     \
-    (esp_opus_dec_cfg_t) {                                                                 \
-        .sample_rate = (uint32_t)(_sample_rate), .channel = ESP_AUDIO_MONO,                \
-        .frame_duration =                                                                  \
-            (esp_opus_dec_frame_duration_t)AS_OPUS_GET_FRAME_DRU_ENUM(_frame_duration_ms), \
-        .self_delimited = false,                                                           \
     }
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
@@ -84,9 +77,7 @@ void AudioService::Initialize(AudioCodec* codec) {
     codec_->Start();
     LogAudioMemory("after_codec_start");
 
-    esp_opus_dec_cfg_t opus_dec_cfg =
-        OPUS_DEC_CFG(codec->output_sample_rate(), OPUS_FRAME_DURATION_MS);
-    auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
+    auto ret = OpenOpusFrameDecoder(codec->output_sample_rate(), OPUS_FRAME_DURATION_MS, &opus_decoder_);
     if (opus_decoder_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", ret);
     } else {
@@ -680,23 +671,14 @@ void AudioService::OpusCodecTask() {
             bool decoded = false;
             if (SetDecodeSampleRate(packet->sample_rate, packet->frame_duration)) {
                 task.pcm.resize(decoder_frame_size_);
-                esp_audio_dec_in_raw_t raw = {
-                    .buffer = (uint8_t*)(packet->payload.data()),
-                    .len = (uint32_t)(packet->payload.size()),
-                    .consumed = 0,
-                    .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
-                };
-                esp_audio_dec_out_frame_t out_frame = {
-                    .buffer = (uint8_t*)(task.pcm.data()),
-                    .len = (uint32_t)(task.pcm.size() * sizeof(int16_t)),
-                    .decoded_size = 0,
-                };
-                esp_audio_dec_info_t dec_info = {};
+                size_t samples = 0;
+                int ret = 0;
                 std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
-                auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
+                const bool frame_ok = DecodeOpusFrame(opus_decoder_, packet->payload.data(),
+                    packet->payload.size(), task.pcm.data(), task.pcm.size(), samples, ret);
                 decoder_lock.unlock();
-                if (ret == ESP_AUDIO_ERR_OK) {
-                    task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
+                if (frame_ok) {
+                    task.pcm.resize(samples);
                     if (decoder_sample_rate_ != codec_->output_sample_rate() &&
                         output_resampler_ != nullptr) {
                         uint32_t target_size = 0;
@@ -836,8 +818,7 @@ bool AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
         output_resampler_ = nullptr;
     }
     // Release the old buffers before allocating new ones on RAM-constrained boards.
-    esp_opus_dec_cfg_t opus_dec_cfg = OPUS_DEC_CFG(sample_rate, frame_duration);
-    const auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
+    const auto ret = OpenOpusFrameDecoder(sample_rate, frame_duration, &opus_decoder_);
     if (opus_decoder_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", ret);
         return false;

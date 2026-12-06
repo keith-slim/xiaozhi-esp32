@@ -24,6 +24,7 @@
 #include "device_state_machine.h"
 #include "conversation_remark_gate.h"
 #include "speech_event_lifecycle.h"
+#include "network_manager.h"
 #include "notify/notify_player.h"
 
 // Main event bits
@@ -142,7 +143,7 @@ public:
     // Opt-in text-only speech using the existing Xiaozhi WebSocket/decoder.
     // Nonblocking: no network work under the StackChan LVGL lock.
     bool RequestAnnouncement(const char* kind, const char* text, bool manual = false,
-                             SpeechEventReceipt* receipt = nullptr);
+                             SpeechEventReceipt* receipt = nullptr, AudioActivityToken activity = {});
     // StackChan-only shutdown scene admission. No other board enables it.
     bool SetLowBatteryMode(bool active);
     bool IsLowBatteryMode() const { return low_battery_mode_.load(); }
@@ -161,11 +162,16 @@ public:
     }
     const char* WakeReplyStatus() { return wake_reply_cache_.Status(); }
     bool IsWakeReplyPreparationActive() const { return wake_reply_cache_.Busy(); }
+    // Queue cancellation of the exact managed standalone event. Does not
+    // interrupt ordinary conversation or a newer announcement.
+    bool CancelAnnouncement(const SpeechEventReceipt& receipt);
     void CancelSleepAnnouncement(); // Never interrupts an ordinary conversation.
     uint8_t ActiveSleepAnnouncement() const; // 0=none, 1=snore, 2=sleep talk; only during TTS.
     // Match S3: dream speech does not need real-world clock or weather facts.
     bool IsSleepTalkAnnouncementPending() const { return speech_event_.CurrentKind() == AnnouncementKind::SleepTalk; }
     bool IsAnnouncementActive() const { return speech_event_.CurrentKind() != AnnouncementKind::None; }
+    // Snapshot of the exact accepted speech, safe under the display lock.
+    AudioActivityToken CurrentSpeechActivity() const { return speech_event_.Current().activity; }
     // Local wake PCM is reserved internally but belongs to the conversation.
     bool IsStandaloneSpeechActive() const {
         const auto kind = speech_event_.CurrentKind();
@@ -225,6 +231,10 @@ private:
         uint32_t pending_peak = 0, rx_gap_max_ms = 0, callback_max_us = 0, lock_max_us = 0;
     } tts_diag_;
     SpeechEventSlot<AnnouncementKind> speech_event_;
+    AudioActivityToken conversation_activity_, notification_activity_; // main task only
+    AudioActivityResult conversation_result_ = AudioActivityResult::Completed;
+    bool BeginConversationActivity();
+    void EndConversationActivity(AudioActivityResult result);
     // Local log identity only; the weather utterance still uses server monologue.
     std::atomic<unsigned> weather_log_generation_{0};
     const char* AnnouncementLogTag(const char* server_kind) const;
@@ -269,14 +279,10 @@ private:
     };
     AudioChannelClosure audio_channel_closure_;  // guarded by mutex_
     unsigned unexpected_audio_loss_generation_ = 0;  // guarded by mutex_
-    bool activation_retry_pending_ = false;
     TaskHandle_t activation_task_handle_ = nullptr;
     bool (*local_network_service_starter_)() = nullptr;
-    bool local_network_connected_ = false; // main event loop only
+    NetworkManager network_; // main event loop only
     bool is_websocket_protocol_ = false;
-    bool auto_reconnect_pending_ = false;
-    unsigned auto_reconnect_attempts_ = 0;
-    int64_t auto_reconnect_due_us_ = 0;
 
 
     // Event handlers
@@ -313,7 +319,7 @@ private:
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
-    void StopNotification();
+    void StopNotification(AudioActivityResult result = AudioActivityResult::Canceled);
     void HandleNotificationFinished(uint32_t playback_id, bool success);
     std::string LastErrorMessage() const;
     bool HasLastErrorMessage() const;

@@ -1,4 +1,5 @@
 #pragma once
+#include "audio_activity_lifecycle.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +36,8 @@ public:
     bool ExplicitPreparation();
     void SetWaitingStatus(const char* status);
     // Only the application idle transport admission gate may start this job.
-    bool Start(std::function<void()> done);
+    bool PreparationRequested();
+    bool Start(uint32_t managed_id, std::function<void(AudioActivityResult)> done);
     // SD persistence is independent of transport/PCM admission. Start only
     // from the idle gate; a write already in progress must finish safely.
     bool StartSave();
@@ -49,7 +51,7 @@ private:
     bool Generate(const std::string& text, Pcm& pcm);
     std::mutex mutex_;
     std::string text_, job_text_;
-    uint32_t revision_ = 1, job_revision_ = 0;
+    uint32_t revision_ = 1, job_revision_ = 0, job_managed_id_ = 0;
     bool attempted_ = false;
     bool force_generate_ = false, job_force_generate_ = false;
     const char* status_ = "disabled";
@@ -57,7 +59,7 @@ private:
     uint32_t save_revision_ = 0;
     int64_t save_not_before_us_ = 0;
     Ready ready_;
-    std::function<void()> done_;
+    std::function<void(AudioActivityResult)> done_;
     std::atomic<bool> busy_{false}, saving_{false}, cancel_{false};
 };
 } // namespace wake_reply

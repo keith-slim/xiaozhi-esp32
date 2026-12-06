@@ -32,6 +32,36 @@
 extern "C" bool stackchan_wake_reply_prepare_allowed() __attribute__((weak));
 extern "C" bool stackchan_wake_reply_manual_prepare_allowed() __attribute__((weak));
 extern "C" bool stackchan_wake_reply_play_allowed() __attribute__((weak));
+extern "C" uint32_t stackchan_audio_event_begin(uint16_t, uint32_t, uint32_t) __attribute__((weak));
+extern "C" bool stackchan_audio_event_acquire(uint16_t, uint32_t, uint32_t) __attribute__((weak));
+extern "C" bool stackchan_audio_event_holds(uint16_t, uint32_t, uint32_t) __attribute__((weak));
+extern "C" void stackchan_audio_event_finish(uint16_t, uint32_t, bool, uint8_t) __attribute__((weak));
+
+namespace {
+AudioActivityToken BeginActivity(AudioActivityType type, uint32_t mask = 0, AudioActivityToken parent = {}) {
+    const auto id = static_cast<uint16_t>(type);
+    return {id, stackchan_audio_event_begin ? stackchan_audio_event_begin(id, parent.generation, mask) : UINT32_MAX, true};
+}
+bool AcquireActivity(AudioActivityToken token, uint32_t mask) {
+    return token && (!stackchan_audio_event_acquire || stackchan_audio_event_acquire(token.type, token.generation, mask));
+}
+void FinishActivity(AudioActivityToken token, AudioActivityResult result) {
+    if (token && stackchan_audio_event_finish)
+        stackchan_audio_event_finish(token.type, token.generation, token.external, static_cast<uint8_t>(result));
+}
+} // namespace
+
+bool Application::BeginConversationActivity() {
+    if (!conversation_activity_) {
+        conversation_activity_ = BeginActivity(AudioActivityType::Conversation);
+        conversation_result_ = AudioActivityResult::Completed;
+    }
+    return static_cast<bool>(conversation_activity_);
+}
+void Application::EndConversationActivity(AudioActivityResult result) {
+    FinishActivity(conversation_activity_, result);
+    conversation_activity_ = {};
+}
 
 // Diagnostic-only: internal heap, largest contiguous allocation and PSRAM.
 static void LogMemorySnapshot(const char* stage) {
@@ -94,7 +124,18 @@ bool Application::SetDeviceStateInternal(DeviceState state, bool local_reply_han
         state == kDeviceStateSpeaking && IsAnnouncementActive();
     const auto previous = GetDeviceState();
     const bool announcement = IsAnnouncementActive();
-    if (!state_machine_.TransitionTo(state, standalone_speech, local_reply_handoff)) return false;
+    // The existing state machine remains the authority on legal transitions.
+    const bool conversation = !announcement && previous != state &&
+        (state == kDeviceStateConnecting || state == kDeviceStateListening || state == kDeviceStateSpeaking);
+    const bool new_conversation = conversation && !conversation_activity_;
+    if (conversation && (!BeginConversationActivity() || !AcquireActivity(conversation_activity_, kActivityConversation))) {
+        if (new_conversation) EndConversationActivity(AudioActivityResult::Failed);
+        return false;
+    }
+    if (!state_machine_.TransitionTo(state, standalone_speech, local_reply_handoff)) {
+        if (new_conversation) EndConversationActivity(AudioActivityResult::Failed);
+        return false;
+    }
     if (previous != state) {
         std::lock_guard<std::mutex> lock(conversation_remark_mutex_);
         if (!announcement && (state == kDeviceStateConnecting ||
@@ -286,6 +327,7 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            conversation_result_ = AudioActivityResult::Failed;
             if (playback_queue_overflow_.exchange(false)) {
                 ClearPendingTtsAudio();
                 audio_service_.ResetDecoder();
@@ -389,7 +431,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
-            if (activation_retry_pending_ && local_network_connected_) {
+            if (network_.ActivationRetryPending() && network_.Connected()) {
                 HandleNetworkConnectedEvent();
             }
             clock_ticks_++;
@@ -474,7 +516,7 @@ void Application::Run() {
 }
 
 void Application::TryStartLocalNetworkService() {
-    if (!local_network_connected_ || !local_network_service_starter_ || IsAnnouncementActive()) return;
+    if (!network_.Connected() || !local_network_service_starter_ || IsAnnouncementActive()) return;
     const auto state = GetDeviceState();
     if (state != kDeviceStateStarting && state != kDeviceStateWifiConfiguring &&
         state != kDeviceStateActivating && state != kDeviceStateIdle) return;
@@ -486,12 +528,12 @@ void Application::TryStartLocalNetworkService() {
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
-    local_network_connected_ = true;
+    network_.SetConnected(true);
     TryStartLocalNetworkService();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
-        (state == kDeviceStateActivating && activation_retry_pending_)) {
+        (state == kDeviceStateActivating && network_.ActivationRetryPending())) {
         // Allocate the activation task or retry on the next clock tick.
         SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
@@ -507,8 +549,8 @@ void Application::HandleNetworkConnectedEvent() {
                 vTaskDelete(NULL);
             },
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
-        activation_retry_pending_ = created != pdPASS;
-        if (activation_retry_pending_) {
+        network_.SetActivationRetryPending(created != pdPASS);
+        if (network_.ActivationRetryPending()) {
             activation_task_handle_ = nullptr;
             ESP_LOGE(TAG, "Activation task allocation failed; retrying on the next clock tick");
         }
@@ -520,7 +562,8 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
-    local_network_connected_ = false;
+    conversation_result_ = AudioActivityResult::Failed;
+    network_.SetConnected(false);
     wake_reply_cache_.Cancel();
     // An accepted speech event owns its cleanup even before opening a socket.
     if (IsAnnouncementActive()) FinishAnnouncement("network_disconnected");
@@ -543,12 +586,12 @@ void Application::HandleNetworkDisconnectedEvent() {
 void Application::MaybeReconnectAudioChannel() {
     if (low_battery_mode_.load()) return;
     if (wake_reply_cache_.Busy()) {
-        if (auto_reconnect_pending_) wake_reply_cache_.Cancel();
+        if (network_.ReconnectPending()) wake_reply_cache_.Cancel();
         return;
     }
-    if (!auto_reconnect_pending_ || !is_websocket_protocol_ || !protocol_ ||
+    if (!network_.ReconnectDue(esp_timer_get_time()) || !is_websocket_protocol_ || !protocol_ ||
         wake_word_handoff_pending_ || IsAnnouncementActive() ||
-        GetDeviceState() != kDeviceStateIdle || esp_timer_get_time() < auto_reconnect_due_us_) {
+        GetDeviceState() != kDeviceStateIdle) {
         return;
     }
 
@@ -559,13 +602,12 @@ void Application::MaybeReconnectAudioChannel() {
         return;
     }
     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-    ++auto_reconnect_attempts_;
-    ESP_LOGI(TAG, "Automatically reconnecting WebSocket (attempt %u)", auto_reconnect_attempts_);
+    const unsigned attempt = network_.BeginAttempt();
+    ESP_LOGI(TAG, "Automatically reconnecting WebSocket (attempt %u)", attempt);
 
     auto* ws = static_cast<WebsocketProtocol*>(protocol_.get());
     if (ws->ReconnectAudioChannel()) {
-        auto_reconnect_pending_ = false;
-        auto_reconnect_attempts_ = 0;
+        network_.Reconnected();
         ESP_LOGI(TAG, "WebSocket reconnected; resuming microphone listening");
         SetListeningMode(listening_mode_);
         return;
@@ -573,9 +615,7 @@ void Application::MaybeReconnectAudioChannel() {
 
     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     SetDeviceState(kDeviceStateIdle);
-    const unsigned shift = std::min(auto_reconnect_attempts_, 4u);
-    const unsigned delay_seconds = std::min(30u, 2u << shift);
-    auto_reconnect_due_us_ = esp_timer_get_time() + static_cast<int64_t>(delay_seconds) * 1000000;
+    const unsigned delay_seconds = network_.RetryAfterFailure(esp_timer_get_time());
     ESP_LOGW(TAG, "WebSocket reconnect failed; next attempt in %u seconds", delay_seconds);
 }
 
@@ -777,7 +817,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
     is_websocket_protocol_ = false;
-    auto_reconnect_pending_ = false;
+    network_.CancelReconnect();
     if (use_mqtt) {
         protocol_ = std::make_unique<MqttProtocol>();
     } else {
@@ -903,10 +943,13 @@ void Application::InitializeProtocol(bool use_mqtt) {
             if (cJSON_IsString(state)) {
                 const char* phase = strcmp(state->valuestring, "completed") == 0 ?
                     "server_stream_completed" : state->valuestring;
-                ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s session=%s",
+                const auto logged_event = speech_event_.Current();
+                const unsigned logged_generation = protocol_ ? protocol_->callback_generation() : 0;
+                const auto managed = logged_generation && logged_event.transport_generation == logged_generation ? logged_event.activity.generation : 0;
+                ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s managed_id=%lu session=%s",
                          AnnouncementLogTag(cJSON_IsString(kind) ? kind->valuestring :
-                           AnnouncementTag(speech_event_.CurrentKind())),
-                         phase, protocol_ ? protocol_->session_id().c_str() : "");
+                           AnnouncementTag(logged_event.kind)),
+                         phase, static_cast<unsigned long>(managed), protocol_ ? protocol_->session_id().c_str() : "");
                 if (strcmp(state->valuestring, "error") == 0 || strcmp(state->valuestring, "skipped") == 0) {
                     auto message = cJSON_GetObjectItem(root, "message");
                     const char* reason = "unknown";
@@ -926,8 +969,8 @@ void Application::InitializeProtocol(bool use_mqtt) {
                         !ScheduleMainTask([this, generation, event, reason, skip]() {
                             if (!speech_event_.Matches(event.id) || !protocol_ ||
                                 protocol_->connection_generation() != generation) return;
-                            ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s reason=%s", AnnouncementTag(event.kind),
-                                     skip ? "skipped" : "error_detail", reason);
+                            ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s managed_id=%lu reason=%s", AnnouncementTag(event.kind),
+                                     skip ? "skipped" : "error_detail", static_cast<unsigned long>(event.activity.generation), reason);
                             FinishAnnouncement(skip ? "skipped_no_recent_conversation" : "server_error", event.id);
                         }, true)) ReportPlaybackQueueOverflow();
                 }
@@ -942,8 +985,12 @@ void Application::InitializeProtocol(bool use_mqtt) {
                                    speech_kind->valuestring : "conversation";
             if (strcmp(state->valuestring, "start") == 0 ||
                 strcmp(state->valuestring, "stop") == 0) {
-                ESP_LOGI(TAG, "[SPEECH] kind=%s phase=tts_%s transport=ws12800",
-                         AnnouncementLogTag(kind_tag), state->valuestring);
+                const auto event = speech_event_.Current();
+                const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                // A stale socket callback must not identify the next utterance.
+                const auto managed = generation && event.transport_generation == generation ? event.activity.generation : 0;
+                ESP_LOGI(TAG, "[SPEECH] kind=%s phase=tts_%s managed_id=%lu transport=ws12800",
+                         AnnouncementLogTag(kind_tag), state->valuestring, static_cast<unsigned long>(managed));
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 const bool normal = cJSON_IsString(speech_kind) &&
@@ -1013,9 +1060,13 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                         glyphs.clear();
                     }
-                    if (std::strcmp(AnnouncementLogTag("monologue"), "weather_change") == 0)
-                        ESP_LOGI(TAG, "[SPEECH] kind=weather_change phase=subtitle text=%s", text->valuestring);
-                    else
+                    if (std::strcmp(AnnouncementLogTag("monologue"), "weather_change") == 0) {
+                        const auto event = speech_event_.Current();
+                        const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                        const auto managed = generation && event.transport_generation == generation ? event.activity.generation : 0;
+                        ESP_LOGI(TAG, "[SPEECH] kind=weather_change phase=subtitle managed_id=%lu text=%s",
+                                 static_cast<unsigned long>(managed), text->valuestring);
+                    } else
                         ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
@@ -1132,9 +1183,8 @@ void Application::HandleAudioChannelClosedEvent() {
         return;
     }
     if (closure.reconnect) {
-        auto_reconnect_pending_ = true;
-        auto_reconnect_attempts_ = 0;
-        auto_reconnect_due_us_ = esp_timer_get_time() + 2000000;
+        conversation_result_ = AudioActivityResult::Failed;
+        network_.ScheduleReconnect(esp_timer_get_time());
         ESP_LOGW(TAG, "Unexpected WebSocket loss while chatting; reconnect scheduled in 2 seconds");
     }
     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -1245,7 +1295,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         }
     }
 
-    auto_reconnect_pending_ = false;
+    network_.CancelReconnect();
     SetListeningMode(mode);
 }
 
@@ -1320,9 +1370,18 @@ void Application::HandleWakeWordDetectedEvent() {
 
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
-    ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
     // Board-specific perception runs independently and must not delay the
     // normal wake-word state transition or audio-channel connection.
+    if (state == kDeviceStateIdle || state == kDeviceStateNotifying || state == kDeviceStateSpeaking ||
+        state == kDeviceStateListening || IsAnnouncementActive()) {
+        if (!BeginConversationActivity()) {
+            ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+            audio_service_.EnableWakeWordDetection(true);
+            return;
+        }
+    }
+    ESP_LOGI(TAG, "Wake word detected: %s (state: %d) managed_id=%lu", wake_word.c_str(), (int)state,
+             static_cast<unsigned long>(conversation_activity_.generation));
     Board::GetInstance().OnWakeWordDetected();
 
     const auto active_kind = speech_event_.CurrentKind();
@@ -1419,7 +1478,7 @@ bool Application::DeferForWakeReply(DeferredWakeReplyAction action) {
         return false;
     }
     wake_reply_cache_.Cancel();
-    auto_reconnect_pending_ = false;
+    network_.CancelReconnect();
     deferred_wake_reply_action_.store(action);
     return true;
 }
@@ -1446,7 +1505,7 @@ void Application::TickWakeReplyPreparation() {
         ? (stackchan_wake_reply_manual_prepare_allowed && stackchan_wake_reply_manual_prepare_allowed())
         : (stackchan_wake_reply_prepare_allowed && stackchan_wake_reply_prepare_allowed());
     if (wake_reply_cache_.Busy()) {
-        if (low_battery_mode_.load() || !local_network_connected_ || !board_allowed)
+        if (low_battery_mode_.load() || !network_.Connected() || !board_allowed)
             wake_reply_cache_.Cancel();
         return;
     }
@@ -1456,9 +1515,9 @@ void Application::TickWakeReplyPreparation() {
     if (low_battery_mode_.load()) return waiting("waiting_power");
     if (!startup_completed_ || pending_startup_wake_word_hint_)
         return waiting("waiting_startup");
-    if (!local_network_connected_ || !is_websocket_protocol_ || !protocol_)
+    if (!network_.Connected() || !is_websocket_protocol_ || !protocol_)
         return waiting("waiting_network");
-    if (auto_reconnect_pending_ || wake_word_handoff_pending_ ||
+    if (network_.ReconnectPending() || wake_word_handoff_pending_ ||
         deferred_wake_reply_action_.load() != DeferredWakeReplyAction::None ||
         GetDeviceState() != kDeviceStateIdle || IsAnnouncementActive())
         return waiting("waiting_conversation");
@@ -1480,9 +1539,13 @@ void Application::TickWakeReplyPreparation() {
     if (wake_reply_cache_.Saving()) return waiting("waiting_storage");
     // Explicit generation takes priority over starting a deferred SD write.
     if (!manual && wake_reply_cache_.StartSave()) return;
-    wake_reply_cache_.Start([this]() {
+    if (!wake_reply_cache_.PreparationRequested()) return;
+    auto activity = BeginActivity(AudioActivityType::WakeReplyPreparation);
+    if (!activity) return waiting("waiting_conversation");
+    if (!wake_reply_cache_.Start(activity.generation, [this, activity](AudioActivityResult result) {
+        FinishActivity(activity, result);
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_REPLY_READY);
-    });
+    })) FinishActivity(activity, AudioActivityResult::Failed);
 }
 
 bool Application::PlayWakeReply(const std::string& wake_word) {
@@ -1495,8 +1558,10 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
         if (wake_reply_cache_.Busy() || !audio_service_.IsPlaybackIdle()) return false;
         ready = wake_reply_cache_.Snapshot();
         if (!ready.pcm) return false;
-        const auto id = speech_event_.Begin(AnnouncementKind::WakeReply, esp_timer_get_time());
-        if (!id) return false;
+        auto activity = BeginActivity(AudioActivityType::WakeReply, 0, conversation_activity_);
+        if (!activity) return false;
+        const auto id = speech_event_.Begin(AnnouncementKind::WakeReply, esp_timer_get_time(), nullptr, activity);
+        if (!id) { FinishActivity(activity, AudioActivityResult::Skipped); return false; }
         if (!audio_service_.PlayWakeReply(ready.pcm)) {
             ReleaseSpeechEvent(speech_event_.Current(), "playback_failed");
             return false;
@@ -1506,7 +1571,8 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
     wake_word_after_announcement_ = wake_word;
     wake_word_handoff_pending_ = true;
     tts_stop_pending_ = true;
-    ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued transport=local text=%s", ready.text.c_str());
+    ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued managed_id=%lu transport=local text=%s",
+             static_cast<unsigned long>(speech_event_.Current().activity.generation), ready.text.c_str());
     if (!SetDeviceState(kDeviceStateSpeaking)) {
         audio_service_.ResetDecoder();
         ReleaseSpeechEvent(speech_event_.Current(), "canceled_state_changed");
@@ -1535,6 +1601,7 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_po
     // skipping this transition would silently drop the wake word invocation.
     if (!SetDeviceStateInternal(kDeviceStateConnecting, local_reply_handoff)) {
         if (local_reply_handoff) SetDeviceState(kDeviceStateIdle);
+        EndConversationActivity(AudioActivityResult::Failed);
         // Wake word detection was stopped by the detection itself; restore it
         // so the device does not become unresponsive to wake words.
         audio_service_.EnableWakeWordDetection(true);
@@ -1544,8 +1611,10 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_po
     if (!protocol_->IsAudioChannelOpened()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
-        if (!Schedule([this, wake_word, skip_popup]() { ContinueWakeWordInvoke(wake_word, skip_popup); }) &&
-            local_reply_handoff) SetDeviceState(kDeviceStateIdle);
+        if (!Schedule([this, wake_word, skip_popup]() { ContinueWakeWordInvoke(wake_word, skip_popup); })) {
+            conversation_result_ = AudioActivityResult::Failed;
+            SetDeviceState(kDeviceStateIdle);
+        }
         return;
     }
     // Channel already opened, continue directly
@@ -1574,8 +1643,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, bool skip
         }
     }
 
-    auto_reconnect_pending_ = false;
-    ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=wake_connected");
+    network_.CancelReconnect();
+    ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=wake_connected managed_id=%lu",
+             static_cast<unsigned long>(conversation_activity_.generation));
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
@@ -1620,6 +1690,8 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(!low_battery_mode_.load());
+            if (!wake_word_handoff_pending_.load() && !IsAnnouncementActive())
+                EndConversationActivity(conversation_result_);
             break;
         case kDeviceStateConnecting:
             announcement_subtitles_linger_ = false;
@@ -1802,6 +1874,8 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         return;
     }
 
+    notification_activity_ = BeginActivity(AudioActivityType::Notification);
+    if (!notification_activity_) return;
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     audio_service_.EnableVoiceProcessing(false);
@@ -1813,6 +1887,8 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        FinishActivity(notification_activity_, AudioActivityResult::Failed);
+        notification_activity_ = {};
         return;
     }
 
@@ -1838,11 +1914,11 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
-        StopNotification();
+        StopNotification(AudioActivityResult::Failed);
     }
 }
 
-void Application::StopNotification() {
+void Application::StopNotification(AudioActivityResult result) {
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
@@ -1851,6 +1927,8 @@ void Application::StopNotification() {
     if (GetDeviceState() == kDeviceStateNotifying) {
         SetDeviceState(kDeviceStateIdle);
     }
+    FinishActivity(notification_activity_, result);
+    notification_activity_ = {};
 }
 
 void Application::HandleNotificationFinished(uint32_t playback_id, bool success) {
@@ -1859,7 +1937,7 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
-    StopNotification();
+    StopNotification(success ? AudioActivityResult::Completed : AudioActivityResult::Failed);
 }
 
 
@@ -1906,7 +1984,8 @@ bool Application::SetLowBatteryMode(bool active) {
     if (!Schedule([this, active]() {
         if (low_battery_mode_.load() != active) return;
         if (active) {
-            auto_reconnect_pending_ = false;
+            conversation_result_ = AudioActivityResult::Canceled;
+            network_.CancelReconnect();
             deferred_wake_reply_action_.store(DeferredWakeReplyAction::None);
             deferred_wake_reply_word_.clear();
             wake_word_handoff_pending_ = false;
@@ -1946,7 +2025,7 @@ bool Application::SetLowBatteryMode(bool active) {
 }
 
 bool Application::RequestAnnouncement(const char* kind, const char* text, bool manual,
-                                      SpeechEventReceipt* receipt) {
+                                      SpeechEventReceipt* receipt, AudioActivityToken activity) {
     if (receipt) receipt->reset();
     std::lock_guard<std::mutex> admission(wake_reply_admission_mutex_);
     if (wake_reply_cache_.Busy()) {
@@ -1980,11 +2059,22 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
     }
 
     // The same lifecycle owns every accepted standalone event and local reply.
-    const auto id = speech_event_.Begin(requested, esp_timer_get_time(), receipt);
-    if (!id) return false;
+    if (activity) {
+        if (stackchan_audio_event_holds && !stackchan_audio_event_holds(activity.type, activity.generation, kActivitySpeech)) return false;
+    } else {
+        const bool wake_greeting = requested == AnnouncementKind::WakeWord || requested == AnnouncementKind::InterruptReply;
+        activity = BeginActivity(low_battery ? AudioActivityType::LowBattery : AudioActivityType::Greeting,
+                                 0, wake_greeting ? conversation_activity_ : AudioActivityToken{});
+        if (!activity) return false;
+    }
+    const auto id = speech_event_.Begin(requested, esp_timer_get_time(), receipt, activity);
+    if (!id) {
+        if (activity.external) FinishActivity(activity, AudioActivityResult::Skipped);
+        return false;
+    }
     if (wake_reply_cache_.Saving()) wake_reply_cache_.Cancel();
-    ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued transport=ws12800 event=%lu", kind,
-             static_cast<unsigned long>(id));
+    ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued managed_id=%lu transport=ws12800 event=%lu", kind,
+             static_cast<unsigned long>(activity.generation), static_cast<unsigned long>(id));
 
     if (!Schedule([this, id, requested, kind = std::string(kind), message = std::string(text)]() {
         if (!speech_event_.Matches(id)) return;
@@ -2023,13 +2113,15 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
             if (!opened || !protocol_->SendAnnouncement(
                     requested == AnnouncementKind::WeatherChange ? "monologue" : kind, message)) {
                 LogMemorySnapshot("announcement_ws_failed");
-                ESP_LOGW(TAG, "[SPEECH] kind=%s phase=send_failed transport=ws12800", kind.c_str());
+                ESP_LOGW(TAG, "[SPEECH] kind=%s phase=send_failed managed_id=%lu transport=ws12800", kind.c_str(),
+                         static_cast<unsigned long>(speech_event_.Current().activity.generation));
                 FinishAnnouncement("send_failed", id);
                 return;
             }
             LogMemorySnapshot("announcement_ws_sent");
-            ESP_LOGI(TAG, "[SPEECH] kind=%s phase=sent transport=ws12800 session=%s",
-                     kind.c_str(), protocol_->session_id().c_str());
+            ESP_LOGI(TAG, "[SPEECH] kind=%s phase=sent managed_id=%lu transport=ws12800 session=%s",
+                     kind.c_str(), static_cast<unsigned long>(speech_event_.Current().activity.generation),
+                     protocol_->session_id().c_str());
         })) FinishAnnouncement("queue_failed", id);
     })) {
         const auto event = speech_event_.Current();
@@ -2046,12 +2138,16 @@ void Application::ReleaseSpeechEvent(const SpeechEventSlot<AnnouncementKind>::Sn
         std::strncmp(result, "canceled", 8) == 0 ? SpeechEventResult::Canceled :
         std::strncmp(result, "skipped", 7) == 0 ? SpeechEventResult::Skipped : SpeechEventResult::Failed;
     if (!speech_event_.Matches(event.id)) return;
-    ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s transport=%s event=%lu",
+    ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s managed_id=%lu transport=%s event=%lu",
              AnnouncementTag(event.kind), outcome == SpeechEventResult::Completed ? "playback_completed" : result,
+             static_cast<unsigned long>(event.activity.generation),
              event.kind == AnnouncementKind::WakeReply ? "local" : "ws12800",
              static_cast<unsigned long>(event.id));
     if (return_idle && (GetDeviceState() == kDeviceStateConnecting || GetDeviceState() == kDeviceStateSpeaking))
         SetDeviceState(kDeviceStateIdle);
+    // End only the exact activity associated with this accepted speech slot.
+    // Physical decoder/transport cleanup has already completed here.
+    FinishActivity(event.activity, static_cast<AudioActivityResult>(static_cast<uint8_t>(outcome) - 1));
     speech_event_.End(event.id, outcome);
 }
 
@@ -2090,7 +2186,8 @@ void Application::FinishAnnouncement(const char* result, uint32_t expected_id) {
         if (handoff) {
             auto word = std::move(wake_word_after_announcement_);
             wake_word_after_announcement_.clear();
-            ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=handoff_to_listening");
+            ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=handoff_to_listening managed_id=%lu",
+                     static_cast<unsigned long>(event.activity.generation));
             BeginWakeWordInvoke(word, true);
         } else {
             wake_word_after_announcement_.clear();
@@ -2118,7 +2215,7 @@ bool Application::IsQuietBackground(AnnouncementKind kind) {
 
 void Application::CloseQuietConversation() {
     quiet_end_pending_ = false;
-    auto_reconnect_pending_ = false;
+    network_.CancelReconnect();
     pending_listening_start_ = false;
     ESP_LOGI(TAG, "[QUIET] current conversation ended");
     if (protocol_) protocol_->CloseAudioChannel();
@@ -2168,8 +2265,20 @@ void Application::QuietModeStarted(bool voice_command) {
         } else if (state == kDeviceStateListening || state == kDeviceStateConnecting) {
             CloseQuietConversation();
         } else if (state == kDeviceStateIdle) {
-            auto_reconnect_pending_ = false;
+            network_.CancelReconnect();
         }
+    });
+}
+
+bool Application::CancelAnnouncement(const SpeechEventReceipt& receipt) {
+    const uint32_t id = speech_event_.IdForReceipt(receipt);
+    if (!id) return SpeechResult(receipt) != SpeechEventResult::Pending;
+    return Schedule([this, id]() {
+        const auto event = speech_event_.Current();
+        if (event.id != id || event.kind == AnnouncementKind::WakeReply) return;
+        if (event.phase != SpeechEventPhase::Queued && protocol_ && protocol_->IsAudioChannelOpened())
+            protocol_->SendAbortSpeaking(kAbortReasonNone);
+        FinishAnnouncement("canceled", id);
     });
 }
 
@@ -2591,7 +2700,7 @@ void Application::ResetProtocol() {
         if (IsAnnouncementActive()) FinishAnnouncement("canceled_protocol_reset");
         else if (protocol_ && protocol_->IsAudioChannelOpened()) protocol_->CloseAudioChannel();
         // Reset protocol
-        auto_reconnect_pending_ = false;
+        network_.CancelReconnect();
         is_websocket_protocol_ = false;
         protocol_.reset();
     });

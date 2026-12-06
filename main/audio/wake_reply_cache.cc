@@ -80,13 +80,19 @@ Ready Cache::Snapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
     return ready_;
 }
-bool Cache::Start(std::function<void()> done) {
+bool Cache::PreparationRequested() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !Busy() && !Saving() && !attempted_ && !text_.empty() && !ready_.pcm &&
+        stackchan_wake_reply_load && stackchan_wake_reply_save;
+}
+bool Cache::Start(uint32_t managed_id, std::function<void(AudioActivityResult)> done) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (Busy() || Saving() || attempted_ || text_.empty() || ready_.pcm ||
         !stackchan_wake_reply_load || !stackchan_wake_reply_save) return false;
     attempted_ = true;
     job_text_ = text_;
     job_revision_ = revision_;
+    job_managed_id_ = managed_id;
     job_force_generate_ = force_generate_;
     status_ = "preparing";
     done_ = std::move(done);
@@ -99,22 +105,23 @@ bool Cache::Start(std::function<void()> done) {
         busy_.store(false);
         status_ = "failed";
         done_ = {};
-        ESP_LOGW(TAG, "[WAKE_REPLY] phase=failed reason=task");
+        ESP_LOGW(TAG, "[WAKE_REPLY] phase=failed managed_id=%lu reason=task", static_cast<unsigned long>(managed_id));
         return false;
     }
     return true;
 }
 void Cache::Run() {
     std::string text;
-    uint32_t revision;
+    uint32_t revision, managed_id;
     bool force_generate;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         text = job_text_;
         revision = job_revision_;
+        managed_id = job_managed_id_;
         force_generate = job_force_generate_;
     }
-    ESP_LOGI(TAG, "[WAKE_REPLY] phase=started");
+    ESP_LOGI(TAG, "[WAKE_REPLY] phase=started managed_id=%lu", static_cast<unsigned long>(managed_id));
     auto audio = std::make_shared<Pcm>();
     const char* result = "failed";
     if (!cancel_.load()) {
@@ -130,7 +137,7 @@ void Cache::Run() {
             if (Generate(text, *audio) && !cancel_.load()) result = "generated";
         }
     }
-    std::function<void()> done;
+    std::function<void(AudioActivityResult)> done;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool canceled = cancel_.load() || revision != revision_;
@@ -145,13 +152,15 @@ void Cache::Run() {
         // Never overwrite the status of a newer saved phrase with a stale job.
         if (revision == revision_ && !ready_.pcm)
             status_ = canceled ? "canceled" : "failed";
-        ESP_LOGI(TAG, "[WAKE_REPLY] phase=%s samples=%u", result,
-                 static_cast<unsigned>(audio->count));
+        ESP_LOGI(TAG, "[WAKE_REPLY] phase=%s managed_id=%lu samples=%u", result,
+                 static_cast<unsigned long>(managed_id), static_cast<unsigned>(audio->count));
         audio.reset();
         done = std::move(done_);
         busy_.store(false);
     }
-    if (done) done();
+    if (done) done(std::strcmp(result, "canceled") == 0 ? AudioActivityResult::Canceled :
+        (std::strcmp(result, "loaded") == 0 || std::strcmp(result, "generated") == 0)
+            ? AudioActivityResult::Completed : AudioActivityResult::Failed);
 }
 
 bool Cache::StartSave() {

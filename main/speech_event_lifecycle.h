@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include "audio_activity_lifecycle.h"
 
 // One owner for an accepted speech event. A receipt identifies the exact
 // request, not just the speech kind or the current audio/idle state.
@@ -21,24 +22,31 @@ public:
         int64_t accepted_us = 0;
         unsigned transport_generation = 0;
         SpeechEventPhase phase = SpeechEventPhase::Queued;
+        AudioActivityToken activity;
     };
     Kind CurrentKind() const { return kind_.load(); }
     Snapshot Current() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return current_;
     }
-    uint32_t Begin(Kind kind, int64_t now_us, SpeechEventReceipt* receipt = nullptr) {
+    uint32_t Begin(Kind kind, int64_t now_us, SpeechEventReceipt* receipt = nullptr, AudioActivityToken activity = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (receipt) receipt->reset();
         if (current_.id || kind == Kind::None) return 0;
         if (++next_id_ == 0) ++next_id_;
-        current_ = {kind, next_id_, now_us, 0, SpeechEventPhase::Queued};
+        current_ = {kind, next_id_, now_us, 0, SpeechEventPhase::Queued, activity};
         if (receipt) {
             receipt_ = std::make_shared<std::atomic<SpeechEventResult>>(SpeechEventResult::Pending);
             *receipt = receipt_;
         }
         kind_.store(kind);
         return current_.id;
+    }
+    // Only the exact receipt can identify an externally managed event.
+    // A terminal/old receipt never identifies a newer event of the same kind.
+    uint32_t IdForReceipt(const SpeechEventReceipt& receipt) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return receipt && receipt_ == receipt ? current_.id : 0;
     }
     bool Matches(uint32_t id) const {
         std::lock_guard<std::mutex> lock(mutex_);

@@ -23,6 +23,7 @@
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "conversation_remark_gate.h"
+#include "speech_event_lifecycle.h"
 #include "notify/notify_player.h"
 
 // Main event bits
@@ -140,7 +141,8 @@ public:
     AudioService& GetAudioService() { return audio_service_; }
     // Opt-in text-only speech using the existing Xiaozhi WebSocket/decoder.
     // Nonblocking: no network work under the StackChan LVGL lock.
-    bool RequestAnnouncement(const char* kind, const char* text, bool manual = false);
+    bool RequestAnnouncement(const char* kind, const char* text, bool manual = false,
+                             SpeechEventReceipt* receipt = nullptr);
     // StackChan-only shutdown scene admission. No other board enables it.
     bool SetLowBatteryMode(bool active);
     bool IsLowBatteryMode() const { return low_battery_mode_.load(); }
@@ -162,17 +164,17 @@ public:
     void CancelSleepAnnouncement(); // Never interrupts an ordinary conversation.
     uint8_t ActiveSleepAnnouncement() const; // 0=none, 1=snore, 2=sleep talk; only during TTS.
     // Match S3: dream speech does not need real-world clock or weather facts.
-    bool IsSleepTalkAnnouncementPending() const { return announcement_kind_.load() == AnnouncementKind::SleepTalk; }
-    bool IsAnnouncementActive() const { return announcement_kind_.load() != AnnouncementKind::None; }
+    bool IsSleepTalkAnnouncementPending() const { return speech_event_.CurrentKind() == AnnouncementKind::SleepTalk; }
+    bool IsAnnouncementActive() const { return speech_event_.CurrentKind() != AnnouncementKind::None; }
     // Local wake PCM is reserved internally but belongs to the conversation.
     bool IsStandaloneSpeechActive() const {
-        const auto kind = announcement_kind_.load();
+        const auto kind = speech_event_.CurrentKind();
         return kind != AnnouncementKind::None && kind != AnnouncementKind::WakeReply;
     }
     // Consumes the one-shot authorization only when the scheduled remark is due.
     std::string TakeDueConversationRemark(bool eligible, bool quiet);
     bool IsWakeWordHandoffPending() const { return wake_word_handoff_pending_.load(); }
-    bool IsStartupAnnouncementActive() const { return announcement_kind_.load() == AnnouncementKind::Startup; }
+    bool IsStartupAnnouncementActive() const { return speech_event_.CurrentKind() == AnnouncementKind::Startup; }
 
     
     /**
@@ -222,14 +224,13 @@ private:
         uint32_t received = 0, accepted = 0, dropped = 0, outside_state = 0;
         uint32_t pending_peak = 0, rx_gap_max_ms = 0, callback_max_us = 0, lock_max_us = 0;
     } tts_diag_;
-    std::atomic<AnnouncementKind> announcement_kind_{AnnouncementKind::None};
+    SpeechEventSlot<AnnouncementKind> speech_event_;
     // Local log identity only; the weather utterance still uses server monologue.
     std::atomic<unsigned> weather_log_generation_{0};
     const char* AnnouncementLogTag(const char* server_kind) const;
     std::atomic<bool> low_battery_mode_{false};
     std::atomic<unsigned> remote_mcp_generation_{0}; // current open WebSocket only
     std::atomic<bool> low_battery_prepared_{false};
-    int64_t announcement_started_us_ = 0; // main task only, bounded timeout
     bool announcement_subtitles_linger_ = false; // main task only
     std::function<std::string()> wake_word_announcement_provider_;
     wake_reply::Cache wake_reply_cache_;
@@ -291,7 +292,9 @@ private:
     void HandleWakeWordDetectedEvent();
     void ContinueOpenAudioChannel(ListeningMode mode);
     void MaybeReconnectAudioChannel();
-    void FinishAnnouncement(const char* result = "completed");
+    void FinishAnnouncement(const char* result = "completed", uint32_t expected_id = 0);
+    void ReleaseSpeechEvent(const SpeechEventSlot<AnnouncementKind>::Snapshot& event, const char* result,
+                            bool return_idle = false);
     void FinishConversationPlayback();
     void CloseQuietConversation();
     struct AnnouncementDescriptor {

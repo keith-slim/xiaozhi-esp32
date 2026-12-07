@@ -38,6 +38,18 @@ extern "C" bool stackchan_audio_event_holds(uint16_t, uint32_t, uint32_t) __attr
 extern "C" void stackchan_audio_event_finish(uint16_t, uint32_t, bool, uint8_t) __attribute__((weak));
 
 namespace {
+// StackChan uses the wake word to enter a conversation, not to interrupt
+// one that is already listening or speaking. Standalone speech still accepts
+// the existing wake-word handoff. Realtime microphone/AEC is independent.
+bool SuppressConversationWakeWord(DeviceState state, bool standalone) {
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+    return !standalone && (state == kDeviceStateListening || state == kDeviceStateSpeaking);
+#else
+    (void)state;
+    (void)standalone;
+    return false;
+#endif
+}
 AudioActivityToken BeginActivity(AudioActivityType type, uint32_t mask = 0, AudioActivityToken parent = {}) {
     const auto id = static_cast<uint16_t>(type);
     return {id, stackchan_audio_event_begin ? stackchan_audio_event_begin(id, parent.generation, mask) : UINT32_MAX, true};
@@ -1366,9 +1378,15 @@ void Application::HandleWakeWordDetectedEvent() {
     if (!protocol_) {
         return;
     }
-    ClearConversationRemark();
 
     auto state = GetDeviceState();
+    // An already queued detector callback can arrive after a state change.
+    // Do not let it abort an active conversation or re-enable wake detection.
+    if (SuppressConversationWakeWord(state, IsStandaloneSpeechActive())) {
+        audio_service_.EnableWakeWordDetection(false);
+        return;
+    }
+    ClearConversationRemark();
     auto wake_word = audio_service_.GetLastWakeWord();
     // Board-specific perception runs independently and must not delay the
     // normal wake-word state transition or audio-channel connection.
@@ -1711,6 +1729,8 @@ void Application::HandleStateChangedEvent() {
                 // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
                 if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
                     pending_listening_start_ = true;
+                    if (SuppressConversationWakeWord(new_state, IsStandaloneSpeechActive()))
+                        audio_service_.EnableWakeWordDetection(false);
                 } else {
                     StartListeningAudio();
                 }
@@ -1728,7 +1748,11 @@ void Application::HandleStateChangedEvent() {
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
+            }
+            if (SuppressConversationWakeWord(new_state, IsStandaloneSpeechActive())) {
+                audio_service_.EnableWakeWordDetection(false);
+            } else if (listening_mode_ != kListeningModeRealtime) {
+                // Standalone speech keeps the existing AFE wake-word handoff.
                 audio_service_.EnableWakeWordDetection(!low_battery_mode_.load() && audio_service_.IsAfeWakeWord());
             }
             break;
@@ -1859,6 +1883,10 @@ void Application::StartListeningAudio() {
 }
 
 void Application::ConfigureWakeWordForListening() {
+    if (SuppressConversationWakeWord(GetDeviceState(), IsStandaloneSpeechActive())) {
+        audio_service_.EnableWakeWordDetection(false);
+        return;
+    }
 #ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
     // Enable wake word detection in listening mode (configured via Kconfig)
     audio_service_.EnableWakeWordDetection(!low_battery_mode_.load() && audio_service_.IsAfeWakeWord());

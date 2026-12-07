@@ -2768,6 +2768,7 @@ void Application::HandleConnectionDone() {
     if (!canceled && result.opened && !opened) CloseAudioChannel(false);
     ESP_LOGI(TAG, "[WS_CONNECT] phase=finished opened=%d canceled=%d", opened, canceled);
     if (canceled) {
+        const bool already_idle = GetDeviceState() == kDeviceStateIdle;
         remote_mcp_generation_.store(0);
         CloseAudioChannel(false);
         if (IsAnnouncementActive()) {
@@ -2780,9 +2781,11 @@ void Application::HandleConnectionDone() {
         }
         // An error may already have moved the device to idle while the
         // canceled announcement still owned its lease. Do not leak that lease.
-        if (GetDeviceState() == kDeviceStateIdle && !IsAnnouncementActive() &&
+        if (already_idle && GetDeviceState() == kDeviceStateIdle && !IsAnnouncementActive() &&
             !wake_word_handoff_pending_.load())
             EndConversationActivity(conversation_.result);
+        // A new IDLE transition is retired by HandleStateChangedEvent, after
+        // the microphone and wake detector have been reconfigured.
     } else {
         result.continuation(opened);
         if (!opened && !result.error.empty()) {

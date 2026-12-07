@@ -28,6 +28,7 @@ public:
     // Only the connection worker calls this; the main task may signal cancellation.
     bool OpenCancelable(bool report_errors, const std::atomic<bool>& cancel);
     void WakeOpenWait();
+    void RetireTransportBeforeOpen();
     // Called on the application task, before preparing a separate speech-only socket.
     bool HasTransport() const;
     bool HasConnectedTransport() const;

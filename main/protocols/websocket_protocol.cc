@@ -184,6 +184,12 @@ void WebsocketProtocol::WakeOpenWait() {
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_CANCEL_OPEN_EVENT);
 }
 
+void WebsocketProtocol::RetireTransportBeforeOpen() {
+    // Called by the application owner, before starting the worker. An old
+    // queued Pong can never retain a socket across this owner-side retirement.
+    if (HasTransport()) DiscardFailedAttempt(websocket_generation_.load());
+}
+
 bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::atomic<bool>* cancel, bool wake_reply) {
     if (cancel && cancel->load()) return false;
     const int64_t connection_started_us = esp_timer_get_time();

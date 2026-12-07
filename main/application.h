@@ -22,7 +22,7 @@
 #include "audio/wake_reply_cache.h"
 #include "device_state.h"
 #include "device_state_machine.h"
-#include "conversation_remark_gate.h"
+#include "conversation_session.h"
 #include "announcement_manager.h"
 #include "network_manager.h"
 #include "connection_attempt.h"
@@ -223,7 +223,7 @@ private:
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     DeviceStateMachine state_machine_;
-    ListeningMode listening_mode_ = kListeningModeAutoStop;
+    ConversationSession conversation_;
     AecMode aec_mode_ = kAecOff;
     mutable std::mutex error_mutex_;
     std::string last_error_message_;
@@ -231,17 +231,10 @@ private:
     int64_t startup_hint_voice_wait_since_us_ = 0; // Main loop; bounded startup sound drain wait.
     AudioService audio_service_;
     TtsPlaybackController tts_playback_{audio_service_};
-    bool quiet_end_pending_ = false; // main task only; current voice command
-    bool quiet_farewell_on_listen_ = false; // scheduled activation during wake/connect
     bool tts_stop_pending_ = false;  // Stay in speaking state until actual queued PCM drains.
-    unsigned normal_tts_generation_ = 0; // main task; explicit normal TTS start only
-    std::string tts_remark_session_;      // main task; validated stop authorization
-    std::mutex conversation_remark_mutex_;
-    ConversationRemarkGate conversation_remark_;
     void ClearConversationRemark();
     announcement::Slot speech_event_;
-    AudioActivityToken conversation_activity_, notification_activity_; // main task only
-    AudioActivityResult conversation_result_ = AudioActivityResult::Completed;
+    AudioActivityToken notification_activity_; // main task only
     bool BeginConversationActivity();
     void EndConversationActivity(AudioActivityResult result);
     // Local log identity only; the weather utterance still uses server monologue.
@@ -278,8 +271,6 @@ private:
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;
-    bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
-    bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     struct AudioChannelClosure {
         unsigned generation = 0;

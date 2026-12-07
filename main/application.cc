@@ -877,6 +877,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+        if (connection_attempt_.Canceling()) return;
         stackchan::contention::Scope contention_rx(stackchan::contention::Kind::Rx);
         const size_t bytes = packet ? packet->payload.size() : 0;
         HandleIncomingTtsAudio(std::move(packet));
@@ -926,6 +927,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
     });
 
     protocol_->OnIncomingJson([this, display](const cJSON* root) {
+        if (connection_attempt_.Canceling()) return;
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
         if (!cJSON_IsString(type)) {
@@ -1106,8 +1108,14 @@ void Application::InitializeProtocol(bool use_mqtt) {
                                  static_cast<unsigned long>(managed), text->valuestring);
                     } else
                         ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                    Schedule([this, display, generation, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        // A canceled/replaced transport cannot leave a queued
+                        // subtitle in the next utterance. Same-generation FIFO
+                        // and playback review remain unchanged.
+                        if (!protocol_ || protocol_->connection_generation() != generation ||
+                            connection_attempt_.Canceling()) return;
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -1122,8 +1130,11 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                Schedule([this, display, generation, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+                    if (!protocol_ || protocol_->connection_generation() != generation ||
+                        connection_attempt_.Canceling()) return;
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -1131,7 +1142,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                Schedule([this, display, generation, emotion_str = std::string(emotion->valuestring)]() {
+                    if (!protocol_ || protocol_->connection_generation() != generation ||
+                        connection_attempt_.Canceling()) return;
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -2701,6 +2715,7 @@ void Application::ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continu
     if (is_websocket_protocol_) {
         connection_reconnect_ = reconnect;
         if (!connection_attempt_.Begin(std::move(continuation))) return;
+        remote_mcp_generation_.store(0);
         static_cast<WebsocketProtocol*>(protocol_.get())->RetireTransportBeforeOpen();
         // Same read-only handshake as the existing PSRAM wake-reply worker.
         // Never perform NVS writes/commits in this worker. Use the established
@@ -2753,6 +2768,7 @@ void Application::HandleConnectionDone() {
     if (!canceled && result.opened && !opened) CloseAudioChannel(false);
     ESP_LOGI(TAG, "[WS_CONNECT] phase=finished opened=%d canceled=%d", opened, canceled);
     if (canceled) {
+        remote_mcp_generation_.store(0);
         CloseAudioChannel(false);
         if (IsAnnouncementActive()) {
             FinishAnnouncement(speech_finish.empty() ? "canceled_connection" : speech_finish.c_str());
@@ -2761,9 +2777,12 @@ void Application::HandleConnectionDone() {
                 conversation_.result = AudioActivityResult::Canceled;
             Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             if (GetDeviceState() == kDeviceStateConnecting) SetDeviceState(kDeviceStateIdle);
-            else if (GetDeviceState() == kDeviceStateIdle && !wake_word_handoff_pending_)
-                EndConversationActivity(conversation_.result);
         }
+        // An error may already have moved the device to idle while the
+        // canceled announcement still owned its lease. Do not leak that lease.
+        if (GetDeviceState() == kDeviceStateIdle && !IsAnnouncementActive() &&
+            !wake_word_handoff_pending_.load())
+            EndConversationActivity(conversation_.result);
     } else {
         result.continuation(opened);
         if (!opened && !result.error.empty()) {

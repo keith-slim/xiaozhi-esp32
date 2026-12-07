@@ -1704,6 +1704,7 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
             quiet_end_pending_ = false;
+            quiet_farewell_on_listen_ = false;
             // Keep a just-raised network error visible. SetDeviceState(idle)
             // queues STATE_CHANGED after Alert(), and the idle handler would
             // otherwise wipe the status, emotion, and chat message.
@@ -1879,6 +1880,7 @@ void Application::StartListeningAudio() {
 
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
+    if (quiet_farewell_on_listen_) RequestQuietFarewell();
     audio_service_.EnableVoiceProcessing(true);
 
     ConfigureWakeWordForListening();
@@ -2284,6 +2286,17 @@ void Application::FinishConversationPlayback() {
     }
 }
 
+void Application::RequestQuietFarewell() {
+    quiet_farewell_on_listen_ = false;
+    if (!is_websocket_protocol_ || !protocol_ || !protocol_->IsAudioChannelOpened()) return;
+    // The existing conversation socket owns the farewell and its playback boundary.
+    // This is not a standalone speech event and never opens a second socket.
+    if (protocol_->SendAnnouncement("quiet_farewell", "scheduled"))
+        ESP_LOGI(TAG, "[QUIET] scheduled farewell requested");
+    else
+        ESP_LOGW(TAG, "[QUIET] scheduled farewell request failed; keep current conversation");
+}
+
 void Application::QuietModeStarted(bool voice_command) {
     Schedule([this, voice_command]() {
         const auto kind = speech_event_.CurrentKind();
@@ -2293,8 +2306,20 @@ void Application::QuietModeStarted(bool voice_command) {
             FinishAnnouncement("canceled_quiet");
             return;
         }
-        if (kind != AnnouncementKind::None) return;
         const auto state = GetDeviceState();
+        if (!voice_command && is_websocket_protocol_) {
+            if (kind == AnnouncementKind::WakeReply ||
+                (kind == AnnouncementKind::None && state == kDeviceStateConnecting)) {
+                quiet_farewell_on_listen_ = true;
+            } else if (kind == AnnouncementKind::None &&
+                       (state == kDeviceStateSpeaking || state == kDeviceStateListening)) {
+                RequestQuietFarewell();
+            } else if (state == kDeviceStateIdle) {
+                network_.CancelReconnect();
+            }
+            return;
+        }
+        if (kind != AnnouncementKind::None) return;
         if (state == kDeviceStateSpeaking || (voice_command && state == kDeviceStateListening)) {
             quiet_end_pending_ = true;
             ESP_LOGI(TAG, "[QUIET] end conversation after playback");

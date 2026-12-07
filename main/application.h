@@ -213,7 +213,8 @@ private:
     std::string startup_wake_word_hint_message_;
     int64_t startup_hint_voice_wait_since_us_ = 0; // Main loop; bounded startup sound drain wait.
     AudioService audio_service_;
-    bool quiet_end_pending_ = false; // main task only; current conversation
+    bool quiet_end_pending_ = false; // main task only; current voice command
+    bool quiet_farewell_on_listen_ = false; // scheduled activation during wake/connect
     bool tts_stop_pending_ = false;  // Stay in speaking state until actual queued PCM drains.
     unsigned normal_tts_generation_ = 0; // main task; explicit normal TTS start only
     std::string tts_remark_session_;      // main task; validated stop authorization
@@ -303,6 +304,7 @@ private:
                             bool return_idle = false);
     void FinishConversationPlayback();
     void CloseQuietConversation();
+    void RequestQuietFarewell();
     struct AnnouncementDescriptor {
         AnnouncementKind kind;
         const char* tag;

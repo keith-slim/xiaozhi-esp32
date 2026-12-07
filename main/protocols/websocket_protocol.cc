@@ -133,11 +133,19 @@ std::shared_ptr<WebSocket> WebsocketProtocol::ExchangeSocket(std::shared_ptr<Web
     return socket;
 }
 
+bool WebsocketProtocol::HasTransport() const {
+    std::lock_guard<std::mutex> lock(socket_mutex_);
+    return static_cast<bool>(websocket_);
+}
+bool WebsocketProtocol::HasConnectedTransport() const {
+    std::lock_guard<std::mutex> lock(socket_mutex_);
+    return websocket_ && websocket_->IsConnected();
+}
 bool WebsocketProtocol::IsAudioChannelOpened() const {
     const unsigned generation = ready_generation_.load();
     if (!generation || generation != websocket_generation_.load()) return false;
-    auto socket = SocketSnapshot();
-    return socket && socket->IsConnected() && !error_occurred_ && !IsTimeout() &&
+    std::lock_guard<std::mutex> lock(socket_mutex_);
+    return websocket_ && websocket_->IsConnected() && !error_occurred_ && !IsTimeout() &&
            ready_generation_.load() == generation && websocket_generation_.load() == generation;
 }
 

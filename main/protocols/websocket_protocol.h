@@ -29,8 +29,8 @@ public:
     bool OpenCancelable(bool report_errors, const std::atomic<bool>& cancel);
     void WakeOpenWait();
     // Called on the application task, before preparing a separate speech-only socket.
-    bool HasTransport() const { return static_cast<bool>(SocketSnapshot()); }
-    bool HasConnectedTransport() const { auto socket = SocketSnapshot(); return socket && socket->IsConnected(); }
+    bool HasTransport() const;
+    bool HasConnectedTransport() const;
     void CloseAudioChannel(bool send_goodbye = true) override;
     bool IsAudioChannelOpened() const override;
     unsigned connection_generation() const override {

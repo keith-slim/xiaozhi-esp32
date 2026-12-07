@@ -23,10 +23,11 @@
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "conversation_remark_gate.h"
-#include "speech_event_lifecycle.h"
+#include "announcement_manager.h"
 #include "network_manager.h"
 #include "connection_attempt.h"
 #include "main_task_queue.h"
+#include "tts_playback_controller.h"
 #include "notify/notify_player.h"
 
 // Main event bits
@@ -58,10 +59,7 @@ enum AecMode {
 class Application {
     // One atomic state represents both exclusive standalone speech ownership
     // and its origin. No separate startup lifecycle/lock is required.
-    enum class AnnouncementKind : uint8_t {
-        None, Touch, Test, Startup, Morning, Bedtime, WakeWord, Timer, Snore, SleepTalk,
-        DreamRemark, Monologue, MonologueTest, LowBattery, DrowsyReply, ConversationRemark, InterruptReply, WakeReply, WeatherChange
-    };
+    using AnnouncementKind = announcement::AnnouncementKind;
 
 public:
     static Application& GetInstance() {
@@ -209,6 +207,7 @@ private:
     std::atomic<bool> playback_queue_overflow_{false};
     std::unique_ptr<Protocol> protocol_;
     ConnectionAttempt connection_attempt_;
+    std::atomic<bool> connection_retiring_{false};
     bool connection_reconnect_ = false; // immutable while worker owns attempt
     std::string connection_speech_finish_; // main task, deferred until transport is closed
     bool connection_reset_pending_ = false;
@@ -218,6 +217,7 @@ private:
     void CancelConnecting();
     void CloseAudioChannel(bool send_goodbye = true);
     bool AudioChannelReady() const;
+    bool ConnectionReserved() const { return connection_attempt_.Busy() || connection_retiring_.load(); }
     void ResetProtocolOnMain();
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
@@ -230,6 +230,7 @@ private:
     std::string startup_wake_word_hint_message_;
     int64_t startup_hint_voice_wait_since_us_ = 0; // Main loop; bounded startup sound drain wait.
     AudioService audio_service_;
+    TtsPlaybackController tts_playback_{audio_service_};
     bool quiet_end_pending_ = false; // main task only; current voice command
     bool quiet_farewell_on_listen_ = false; // scheduled activation during wake/connect
     bool tts_stop_pending_ = false;  // Stay in speaking state until actual queued PCM drains.
@@ -238,17 +239,7 @@ private:
     std::mutex conversation_remark_mutex_;
     ConversationRemarkGate conversation_remark_;
     void ClearConversationRemark();
-    std::mutex pending_tts_audio_mutex_;
-    std::deque<std::unique_ptr<AudioStreamPacket>> pending_tts_audio_;
-    bool tts_start_pending_ = false;
-    // Protected by pending_tts_audio_mutex_; no per-packet allocations or logs.
-    struct TtsDiagnostics {
-        bool active = false, stall_reported = false;
-        int64_t started_us = 0, last_rx_us = 0;
-        uint32_t received = 0, accepted = 0, dropped = 0, outside_state = 0;
-        uint32_t pending_peak = 0, rx_gap_max_ms = 0, callback_max_us = 0, lock_max_us = 0;
-    } tts_diag_;
-    SpeechEventSlot<AnnouncementKind> speech_event_;
+    announcement::Slot speech_event_;
     AudioActivityToken conversation_activity_, notification_activity_; // main task only
     AudioActivityResult conversation_result_ = AudioActivityResult::Completed;
     bool BeginConversationActivity();
@@ -322,14 +313,6 @@ private:
     void FinishConversationPlayback();
     void CloseQuietConversation();
     void RequestQuietFarewell();
-    struct AnnouncementDescriptor {
-        AnnouncementKind kind;
-        const char* tag;
-        bool quiet_background;
-    };
-    static const AnnouncementDescriptor kAnnouncements[];
-    static bool IsQuietBackground(AnnouncementKind kind);
-    static const char* AnnouncementTag(AnnouncementKind kind);
     void BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
     bool SetDeviceStateInternal(DeviceState state, bool local_reply_handoff);
     void ContinueWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);

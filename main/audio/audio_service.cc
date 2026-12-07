@@ -1,4 +1,5 @@
 #include "audio_service.h"
+#include "contention_trace.h"
 #include "board.h"
 #include "opus_stream_format.h"
 #include "opus_frame_decoder.h"
@@ -258,6 +259,7 @@ void AudioService::Stop() {
 }
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+    stackchan::contention::Scope contention_mic(stackchan::contention::Kind::Mic);
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -301,6 +303,7 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     audio_debugger_->Feed(data);
 #endif
 
+    contention_mic.Finish(data.size() * sizeof(int16_t));
     return true;
 }
 
@@ -521,6 +524,8 @@ void AudioService::AudioOutputTask() {
         const int64_t output_started = esp_timer_get_time();
         codec_->OutputData(task.pcm);
         const int64_t output_finished = esp_timer_get_time();
+        stackchan::contention::Record(stackchan::contention::Kind::Output, output_started,
+            output_finished, task.pcm.size() * sizeof(int16_t));
 
         // Use the PCM submitted to the speaker as the only subtitle clock.
         // Notifications have a separate non-zero playback_id.
@@ -700,7 +705,10 @@ void AudioService::OpusCodecTask() {
                 ESP_LOGE(TAG, "Audio decoder is not configured");
             }
 
-            const auto decode_us = static_cast<uint32_t>(esp_timer_get_time() - decode_started);
+            const auto decode_finished = esp_timer_get_time();
+            const auto decode_us = static_cast<uint32_t>(decode_finished - decode_started);
+            stackchan::contention::Record(stackchan::contention::Kind::Decode, decode_started,
+                decode_finished, packet->payload.size(), decoded ? 0 : 1);
             lock.lock();
             if (diag_epoch == playback_diag_epoch_ && packet->playback_id == 0) {
                 if (decode_us > playback_diag_.decode_max_us) playback_diag_.decode_max_us = decode_us;
@@ -754,7 +762,10 @@ void AudioService::OpusCodecTask() {
                     .len = (uint32_t)encoder_outbuf_size_,
                     .encoded_bytes = 0,
                 };
+                stackchan::contention::Scope contention_encode(stackchan::contention::Kind::Encode);
                 auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
+                contention_encode.Finish(ret == ESP_AUDIO_ERR_OK ? out.encoded_bytes : 0,
+                                         ret == ESP_AUDIO_ERR_OK ? 0 : 1);
                 if (ret == ESP_AUDIO_ERR_OK) {
                     packet->payload.resize(out.encoded_bytes);
 

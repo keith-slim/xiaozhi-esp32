@@ -1,4 +1,5 @@
 #include "application.h"
+#include "audio/contention_trace.h"
 #include <hal/hal.h>
 #include "assets.h"
 #include "assets/lang_config.h"
@@ -406,7 +407,9 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                if (protocol_ && !stackchan::contention::MeasureSend(packet->payload.size(), [&] {
+                        return protocol_->SendAudio(std::move(packet));
+                    })) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
                     // turn deadlocks the whole audio input pipeline, as no new
@@ -855,7 +858,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+        stackchan::contention::Scope contention_rx(stackchan::contention::Kind::Rx);
+        const size_t bytes = packet ? packet->payload.size() : 0;
         HandleIncomingTtsAudio(std::move(packet));
+        contention_rx.Finish(bytes);
     });
 
     protocol_->OnAudioChannelOpened([this, codec]() {
@@ -1667,7 +1673,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, bool skip
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
-        protocol_->SendAudio(std::move(packet));
+        stackchan::contention::MeasureSend(packet->payload.size(), [&] {
+            return protocol_->SendAudio(std::move(packet));
+        });
     }
     // Set the chat state to wake word detected
     protocol_->SendWakeWordDetected(wake_word);

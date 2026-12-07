@@ -113,6 +113,7 @@ void AudioService::Initialize(AudioCodec* codec) {
 #else
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
+    audio_engine_->SetOutputBufferProvider([this]() { return encode_pcm_recycler_.Take(); });
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
@@ -277,12 +278,13 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
             uint32_t output_samples = 0;
             esp_ae_rate_cvt_get_max_out_sample_num(input_resampler_, in_sample_num,
                                                    &output_samples);
-            auto resampled = std::vector<int16_t>(output_samples * codec_->input_channels());
+            auto& resampled = input_resample_buffer_;
+            resampled.resize(output_samples * codec_->input_channels());
             uint32_t actual_output = output_samples;
             esp_ae_rate_cvt_process(input_resampler_, (esp_ae_sample_t)data.data(), in_sample_num,
                                     (esp_ae_sample_t)resampled.data(), &actual_output);
             resampled.resize(actual_output * codec_->input_channels());
-            data = std::move(resampled);
+            data.swap(resampled);
         }
     } else {
         data.resize(samples * codec_->input_channels());
@@ -495,6 +497,7 @@ void AudioService::AudioOutputTask() {
             const size_t count = std::min<size_t>(wake_reply::Rate * OPUS_FRAME_DURATION_MS / 1000,
                 wake_reply_pcm_->count - wake_reply_offset_);
             const auto* first = wake_reply_pcm_->data + wake_reply_offset_;
+            task.pcm = playback_pcm_recycler_.Take();
             task.pcm.assign(first, first + count);
             wake_reply_offset_ += count;
             if (wake_reply_offset_ == wake_reply_pcm_->count) {
@@ -626,6 +629,7 @@ void AudioService::AudioOutputTask() {
             }
             playback_diag_.last_output_us = output_finished;
         }
+        RecyclePcm(playback_pcm_recycler_, std::move(task.pcm));
         output_in_flight_ = false;
         notify_drained = MarkPlaybackDrainedLocked();
         audio_queue_cv_.notify_all();
@@ -640,6 +644,9 @@ void AudioService::AudioOutputTask() {
 }
 
 void AudioService::OpusCodecTask() {
+    // Resampler scratch belongs to the codec task; swap rather than allocate
+    // and discard an intermediate PCM vector every frame.
+    std::vector<int16_t> resample_scratch;
 #if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
     AudioSignalStats encode_stats;
     int64_t encode_stats_at = esp_timer_get_time();
@@ -671,6 +678,7 @@ void AudioService::OpusCodecTask() {
             task.timestamp = packet->timestamp;
             task.playback_id = packet->playback_id;
             task.media_position_ms = packet->media_position_ms;
+            task.pcm = playback_pcm_recycler_.Take();
 
             const int64_t decode_started = esp_timer_get_time();
             bool decoded = false;
@@ -689,13 +697,14 @@ void AudioService::OpusCodecTask() {
                         uint32_t target_size = 0;
                         esp_ae_rate_cvt_get_max_out_sample_num(output_resampler_, task.pcm.size(),
                                                                &target_size);
-                        std::vector<int16_t> resampled(target_size);
+                        auto& resampled = resample_scratch;
+                        resampled.resize(target_size);
                         uint32_t actual_output = target_size;
                         esp_ae_rate_cvt_process(output_resampler_, (esp_ae_sample_t)task.pcm.data(),
                                                 task.pcm.size(), (esp_ae_sample_t)resampled.data(),
                                                 &actual_output);
                         resampled.resize(actual_output);
-                        task.pcm = std::move(resampled);
+                        task.pcm.swap(resampled);
                     }
                     decoded = true;
                 } else {
@@ -718,6 +727,8 @@ void AudioService::OpusCodecTask() {
             }
             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
                 audio_playback_queue_.push_back(std::move(task));
+            } else {
+                RecyclePcm(playback_pcm_recycler_, std::move(task.pcm));
             }
             decode_in_flight_ = false;
             debug_statistics_.decode_count++;
@@ -736,7 +747,10 @@ void AudioService::OpusCodecTask() {
             audio_queue_cv_.notify_all();
             lock.unlock();
 
-            auto packet = std::make_unique<AudioStreamPacket>();
+            auto packet = task.type == kAudioTaskTypeEncodeToSendQueue ? send_packet_recycler_.Take() : nullptr;
+            if (!packet) packet = std::make_unique<AudioStreamPacket>();
+            packet->playback_id = 0;
+            packet->media_position_ms = 0;
             packet->frame_duration = OPUS_FRAME_DURATION_MS;
             packet->sample_rate = 16000;
             packet->timestamp = task.timestamp;
@@ -775,6 +789,7 @@ void AudioService::OpusCodecTask() {
                             /* Never let a full send queue stall encoding: stale realtime
                              * audio is useless to the server, so drop the oldest packet. */
                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                RecycleSendPacket(std::move(audio_send_queue_.front()));
                                 audio_send_queue_.pop_front();
                             }
                             audio_send_queue_.push_back(std::move(packet));
@@ -801,6 +816,10 @@ void AudioService::OpusCodecTask() {
                          "Failed to encode audio: encoder not configured or invalid frame size "
                          "(got %u, expected %u)",
                          task.pcm.size(), encoder_frame_size_);
+            }
+            if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                RecyclePcm(encode_pcm_recycler_, std::move(task.pcm));
+                RecycleSendPacket(std::move(packet));
             }
             lock.lock();
         }
@@ -871,6 +890,8 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
          * whole input pipeline when the send queue stops being drained (e.g. network
          * congestion or a failed UDP send). */
         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+            if (audio_encode_queue_.front().type == kAudioTaskTypeEncodeToSendQueue)
+                RecyclePcm(encode_pcm_recycler_, std::move(audio_encode_queue_.front().pcm));
             audio_encode_queue_.pop_front();
             dropped_total = ++debug_statistics_.encode_drop_count;
         }
@@ -910,6 +931,22 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
     return true;
+}
+
+void AudioService::RecyclePcm(AudioBufferRecycler<std::vector<int16_t>, 3>& recycler,
+                              std::vector<int16_t> pcm) {
+    // Do not retain unusually large format buffers in the normal PCM pool.
+    if (pcm.capacity() != 0 && pcm.capacity() <= 4096) {
+        pcm.clear();
+        recycler.Put(std::move(pcm));
+    }
+}
+
+void AudioService::RecycleSendPacket(std::unique_ptr<AudioStreamPacket> packet) {
+    if (packet && packet->payload.capacity() <= 4096) {
+        packet->payload.clear();
+        send_packet_recycler_.Put(std::move(packet));
+    }
 }
 
 std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {

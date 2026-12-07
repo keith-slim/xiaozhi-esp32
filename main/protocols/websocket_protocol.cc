@@ -67,6 +67,11 @@ bool WebsocketProtocol::Start() {
 }
 
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+    return SendAudioRetained(packet);
+}
+
+bool WebsocketProtocol::SendAudioRetained(std::unique_ptr<AudioStreamPacket>& packet) {
+    if (!packet) return false;
     if (!IsAudioChannelOpened()) {
         return false;
     }

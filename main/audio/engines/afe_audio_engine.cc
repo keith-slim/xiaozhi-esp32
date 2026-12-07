@@ -396,10 +396,13 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
         }
     }
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * afe_channels;
-    while (input_buffer_.size() >= chunk_size) {
-        afe_iface_->feed(afe_data_, input_buffer_.data());
-        input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
+    if (!chunk_size) return;
+    size_t consumed = 0;
+    while (input_buffer_.size() - consumed >= chunk_size) {
+        afe_iface_->feed(afe_data_, input_buffer_.data() + consumed);
+        consumed += chunk_size;
     }
+    if (consumed) input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + consumed);
 }
 
 void AfeAudioEngine::EnableWakeWordDetection(bool enable) {
@@ -743,17 +746,7 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
 
     size_t samples = result->data_size / sizeof(int16_t);
     AppendConversationAudio(result->data, samples, 1);
-    while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
-        if (output_buffer_.size() == static_cast<size_t>(frame_samples_)) {
-            output_callback_(std::move(output_buffer_));
-            output_buffer_.clear();
-            output_buffer_.reserve(frame_samples_);
-        } else {
-            output_callback_(std::vector<int16_t>(output_buffer_.begin(),
-                                                  output_buffer_.begin() + frame_samples_));
-            output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
-        }
-    }
+    EmitOutputFrames(output_buffer_, frame_samples_, output_callback_);
 }
 
 void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {
@@ -766,11 +759,7 @@ void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {
     }
     const size_t channels = std::max(codec_->input_channels(), 1);
     AppendConversationAudio(data.data(), data.size() / channels, channels);
-    while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
-        output_callback_(
-            std::vector<int16_t>(output_buffer_.begin(), output_buffer_.begin() + frame_samples_));
-        output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
-    }
+    EmitOutputFrames(output_buffer_, frame_samples_, output_callback_);
 }
 
 void AfeAudioEngine::EncodeWakeWordData() {

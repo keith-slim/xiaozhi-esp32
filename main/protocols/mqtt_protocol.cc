@@ -202,6 +202,11 @@ bool MqttProtocol::SendText(const std::string& text) {
 }
 
 bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+    return SendAudioRetained(packet);
+}
+
+bool MqttProtocol::SendAudioRetained(std::unique_ptr<AudioStreamPacket>& packet) {
+    if (!packet) return false;
     constexpr size_t kAudioHeaderSize = 16;
 
     // Keep the critical section short: only snapshot the channel state here.

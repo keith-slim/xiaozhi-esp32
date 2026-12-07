@@ -23,6 +23,7 @@
 #include "audio_debugger.h"
 #include "audio_engine.h"
 #include "fixed_queue.h"
+#include "audio_buffer_recycler.h"
 #include "ogg_demuxer.h"
 #include "protocol.h"
 
@@ -161,6 +162,7 @@ public:
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+    void RecycleSendPacket(std::unique_ptr<AudioStreamPacket> packet);
     void PlaySound(const std::string_view& sound);
     bool PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
@@ -177,6 +179,7 @@ private:
     std::mutex decoder_mutex_;
     std::mutex input_resampler_mutex_;
     esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
+    std::vector<int16_t> input_resample_buffer_; // input_resampler_mutex_
     esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
 
     // Encoder/Decoder state
@@ -209,6 +212,11 @@ private:
         audio_testing_queue_;
     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
+    // Separate small pools preserve normal queue capacity and ownership.
+    AudioBufferRecycler<std::vector<int16_t>, 3> encode_pcm_recycler_, playback_pcm_recycler_;
+    AudioBufferRecycler<std::unique_ptr<AudioStreamPacket>, 4> send_packet_recycler_;
+    static void RecyclePcm(AudioBufferRecycler<std::vector<int16_t>, 3>& recycler,
+                           std::vector<int16_t> pcm);
     std::shared_ptr<const wake_reply::Pcm> wake_reply_pcm_;
     size_t wake_reply_offset_ = 0; // guarded by audio_queue_mutex_
     bool decode_in_flight_ = false;

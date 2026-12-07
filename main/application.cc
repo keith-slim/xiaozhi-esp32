@@ -407,9 +407,11 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !stackchan::contention::MeasureSend(packet->payload.size(), [&] {
-                        return protocol_->SendAudio(std::move(packet));
-                    })) {
+                const bool sent = !protocol_ || stackchan::contention::MeasureSend(packet->payload.size(), [&] {
+                    return protocol_->SendAudioRetained(packet);
+                });
+                audio_service_.RecycleSendPacket(std::move(packet));
+                if (!sent) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
                     // turn deadlocks the whole audio input pipeline, as no new

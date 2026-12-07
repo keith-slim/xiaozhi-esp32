@@ -180,15 +180,5 @@ void LiteAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {
         }
     }
 
-    while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
-        if (output_buffer_.size() == static_cast<size_t>(frame_samples_)) {
-            output_callback_(std::move(output_buffer_));
-            output_buffer_.clear();
-            output_buffer_.reserve(frame_samples_);
-        } else {
-            output_callback_(std::vector<int16_t>(
-                output_buffer_.begin(), output_buffer_.begin() + frame_samples_));
-            output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
-        }
-    }
+    EmitOutputFrames(output_buffer_, frame_samples_, output_callback_);
 }

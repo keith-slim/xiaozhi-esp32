@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 
 struct AudioStreamPacket {
     int sample_rate = 0;
@@ -67,6 +68,11 @@ public:
     virtual void CloseAudioChannel(bool send_goodbye = true) = 0;
     virtual bool IsAudioChannelOpened() const = 0;
     virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
+    // Synchronous transports can leave the packet with the caller for reuse.
+    // Other implementations retain the original ownership-transfer behavior.
+    virtual bool SendAudioRetained(std::unique_ptr<AudioStreamPacket>& packet) {
+        return SendAudio(std::move(packet));
+    }
     virtual void SendWakeWordDetected(const std::string& wake_word);
     virtual void SendStartListening(ListeningMode mode);
     virtual void SendStopListening();

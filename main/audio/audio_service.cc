@@ -948,6 +948,19 @@ void AudioService::RecycleSendPacket(std::unique_ptr<AudioStreamPacket> packet) 
     }
 }
 
+bool AudioService::HasPendingSendPackets() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return !audio_send_queue_.empty();
+}
+
+void AudioService::DiscardSendQueue() {
+    // One bounded clear under the ownership lock instead of a repeated pop
+    // that races indefinitely with an active producer. No task waits for
+    // send-queue space: realtime input already drops its oldest frame.
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    audio_send_queue_.clear();
+}
+
 std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     if (audio_send_queue_.empty()) {

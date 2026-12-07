@@ -214,13 +214,7 @@ void Application::Initialize() {
     };
     callbacks.on_speech_playback_progress = [this](uint32_t generation, uint32_t played_ms) {
         if (GetDeviceState() != kDeviceStateSpeaking) return;
-        Schedule([this, generation, played_ms]() {
-            if (GetDeviceState() == kDeviceStateSpeaking &&
-                audio_service_.PlaybackGeneration() == generation) {
-                const auto elapsed = std::to_string(played_ms);
-                Board::GetInstance().GetDisplay()->SetChatMessage("assistant_tick", elapsed.c_str());
-            }
-        });
+        SchedulePlaybackProgress(generation, played_ms);
     };
     callbacks.on_speech_phrase_boundary = [this](uint32_t generation, uint32_t played_ms) {
         if (GetDeviceState() != kDeviceStateSpeaking) return;
@@ -406,21 +400,30 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+            // Bound a backlog's work per dispatch, without changing packet order
+            // or the normal one-packet realtime path. A synchronous individual
+            // send may still block; the connection policy remains unchanged.
+            constexpr unsigned kSendBatch = 8;
+            constexpr int64_t kSendBudgetUs = 10000;
+            const int64_t begin = esp_timer_get_time();
+            for (unsigned i = 0; i < kSendBatch; ++i) {
+                auto packet = audio_service_.PopPacketFromSendQueue();
+                if (!packet) break;
                 const bool sent = !protocol_ || stackchan::contention::MeasureSend(packet->payload.size(), [&] {
                     return protocol_->SendAudioRetained(packet);
                 });
                 audio_service_.RecycleSendPacket(std::move(packet));
                 if (!sent) {
-                    // Drop the remaining packets. Leaving them in the queue would
-                    // stall the Opus codec task (it waits for queue space), which in
-                    // turn deadlocks the whole audio input pipeline, as no new
-                    // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
-                    while (audio_service_.PopPacketFromSendQueue())
-                        ;
+                    // Discard stale realtime audio on a failed send as before.
+                    audio_service_.DiscardSendQueue();
                     break;
                 }
+                if (esp_timer_get_time() - begin >= kSendBudgetUs) break;
             }
+            // The producer also signals after publishing a packet. Checking
+            // under the queue mutex prevents a leftover backlog losing its wake.
+            if (audio_service_.HasPendingSendPackets())
+                xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -436,10 +439,21 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SCHEDULE) {
             std::unique_lock<std::mutex> lock(mutex_);
-            auto tasks = std::move(main_tasks_);
+            // Keep this snapshot FIFO intact: TTS start, subtitles, phrase
+            // boundaries and stop must not be reordered across dispatches.
+            std::deque<MainTask> tasks;
+            tasks.swap(main_tasks_);
             lock.unlock();
             for (auto& task : tasks) {
-                task();
+                if (task.playback_progress) {
+                    if (GetDeviceState() == kDeviceStateSpeaking &&
+                        audio_service_.PlaybackGeneration() == task.generation) {
+                        const auto elapsed = std::to_string(task.played_ms);
+                        Board::GetInstance().GetDisplay()->SetChatMessage("assistant_tick", elapsed.c_str());
+                    }
+                } else {
+                    task.callback();
+                }
             }
         }
 
@@ -1477,8 +1491,7 @@ void Application::HandleWakeWordDetectedEvent() {
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
         // Clear send queue to avoid sending residues to server
-        while (audio_service_.PopPacketFromSendQueue())
-            ;
+        audio_service_.DiscardSendQueue();
 
         if (state == kDeviceStateListening) {
             protocol_->SendStartListening(GetDefaultListeningMode());
@@ -1921,9 +1934,8 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     audio_service_.EnableVoiceProcessing(false);
     audio_service_.EnableWakeWordDetection(!low_battery_mode_.load() && audio_service_.IsAfeWakeWord());
     audio_service_.ReleaseWakeWordResources();
-    while (audio_service_.PopPacketFromSendQueue()) {
-        // Discard microphone audio left over from a previous conversation.
-    }
+    // Discard microphone audio left over from a previous conversation.
+    audio_service_.DiscardSendQueue();
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -2369,6 +2381,14 @@ void Application::ReportPlaybackQueueOverflow() {
 }
 
 bool Application::ScheduleMainTask(std::function<void()>&& callback, bool playback_transition) {
+    return EnqueueMainTask({std::move(callback)}, playback_transition);
+}
+
+void Application::SchedulePlaybackProgress(uint32_t generation, uint32_t played_ms) {
+    EnqueueMainTask({{}, generation, played_ms, true}, false);
+}
+
+bool Application::EnqueueMainTask(MainTask task, bool playback_transition) {
     static constexpr size_t kMaxMainTasks = 128;
     static constexpr size_t kReservedPlaybackTasks = 8;
     // Keep start/stop in the same FIFO as the subtitles, even when ordinary
@@ -2377,8 +2397,15 @@ bool Application::ScheduleMainTask(std::function<void()>&& callback, bool playba
     bool queued = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (main_tasks_.size() < limit) {
-            main_tasks_.push_back(std::move(callback));
+        // Only adjacent position updates of the same playback may merge.
+        // Never move a tick across a subtitle, phrase boundary, or start/stop.
+        if (task.playback_progress && !main_tasks_.empty() &&
+            main_tasks_.back().playback_progress &&
+            main_tasks_.back().generation == task.generation) {
+            main_tasks_.back().played_ms = std::max(main_tasks_.back().played_ms, task.played_ms);
+            queued = true;
+        } else if (main_tasks_.size() < limit) {
+            main_tasks_.push_back(std::move(task));
             queued = true;
         }
     }

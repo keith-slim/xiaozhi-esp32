@@ -195,10 +195,18 @@ private:
     ~Application();
 
     bool ScheduleMainTask(std::function<void()>&& callback, bool playback_transition);
+    void SchedulePlaybackProgress(uint32_t generation, uint32_t played_ms);
     void ReportPlaybackQueueOverflow();
 
     std::mutex mutex_;
-    std::deque<std::function<void()>> main_tasks_;
+    struct MainTask {
+        std::function<void()> callback;
+        uint32_t generation = 0;
+        uint32_t played_ms = 0;
+        bool playback_progress = false;
+    };
+    bool EnqueueMainTask(MainTask task, bool playback_transition);
+    std::deque<MainTask> main_tasks_;
     std::atomic<uint32_t> dropped_main_tasks_{0};
     std::atomic<bool> playback_queue_overflow_{false};
     std::unique_ptr<Protocol> protocol_;

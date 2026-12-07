@@ -328,7 +328,7 @@ void Application::Run() {
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
         MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
-        MAIN_EVENT_AUDIO_CHANNEL_CLOSED | MAIN_EVENT_WAKE_REPLY_READY;
+        MAIN_EVENT_AUDIO_CHANNEL_CLOSED | MAIN_EVENT_WAKE_REPLY_READY | MAIN_EVENT_CONNECTION_DONE;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -338,7 +338,7 @@ void Application::Run() {
             if (playback_queue_overflow_.exchange(false)) {
                 ClearPendingTtsAudio();
                 audio_service_.ResetDecoder();
-                if (protocol_ && !IsAnnouncementActive()) protocol_->CloseAudioChannel(false);
+                if (protocol_ && !IsAnnouncementActive()) CloseAudioChannel(false);
             }
             if (IsAnnouncementActive()) FinishAnnouncement("network_error");
             if (GetDeviceState() == kDeviceStateNotifying) {
@@ -460,6 +460,7 @@ void Application::Run() {
         if (bits & MAIN_EVENT_AUDIO_CHANNEL_CLOSED) {
             HandleAudioChannelClosedEvent();
         }
+        if (bits & MAIN_EVENT_CONNECTION_DONE) HandleConnectionDone();
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             if (network_.ActivationRetryPending() && network_.Connected()) {
@@ -474,8 +475,8 @@ void Application::Run() {
             // the single audio decoder. Cancel and fully close that socket
             // BEFORE starting the wake-word greeting on a new Live turn.
             if (!pending_wake_word_greeting_.empty()) {
-                if (!IsAnnouncementActive() && GetDeviceState() == kDeviceStateIdle &&
-                    (!protocol_ || !protocol_->IsAudioChannelOpened()) &&
+                if (!connection_attempt_.Busy() && !IsAnnouncementActive() && GetDeviceState() == kDeviceStateIdle &&
+                    (!protocol_ || !AudioChannelReady()) &&
                     audio_service_.IsPlaybackIdle() &&
                     RequestAnnouncement(pending_wake_word_greeting_kind_, pending_wake_word_greeting_.c_str())) {
                     ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued_after_interruption", pending_wake_word_greeting_kind_);
@@ -494,8 +495,8 @@ void Application::Run() {
             // the announcement has ended AND its socket is fully closed.
             if (pending_wake_word_greeting_.empty() &&
                 wake_word_handoff_pending_ && !IsAnnouncementActive()) {
-                if (GetDeviceState() == kDeviceStateIdle &&
-                    (!protocol_ || !protocol_->IsAudioChannelOpened()) &&
+                if (!connection_attempt_.Busy() && GetDeviceState() == kDeviceStateIdle &&
+                    (!protocol_ || !AudioChannelReady()) &&
                     audio_service_.IsPlaybackIdle()) {
                     std::string word = std::move(wake_word_after_announcement_);
                     wake_word_after_announcement_.clear();
@@ -606,7 +607,7 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
     }
 
     // Update the status bar immediately to show the network state
@@ -620,7 +621,7 @@ void Application::MaybeReconnectAudioChannel() {
         if (network_.ReconnectPending()) wake_reply_cache_.Cancel();
         return;
     }
-    if (!network_.ReconnectDue(esp_timer_get_time()) || !is_websocket_protocol_ || !protocol_ ||
+    if (connection_attempt_.Busy() || !network_.ReconnectDue(esp_timer_get_time()) || !is_websocket_protocol_ || !protocol_ ||
         wake_word_handoff_pending_ || IsAnnouncementActive() ||
         GetDeviceState() != kDeviceStateIdle) {
         return;
@@ -636,18 +637,22 @@ void Application::MaybeReconnectAudioChannel() {
     const unsigned attempt = network_.BeginAttempt();
     ESP_LOGI(TAG, "Automatically reconnecting WebSocket (attempt %u)", attempt);
 
-    auto* ws = static_cast<WebsocketProtocol*>(protocol_.get());
-    if (ws->ReconnectAudioChannel()) {
-        network_.Reconnected();
-        ESP_LOGI(TAG, "WebSocket reconnected; resuming microphone listening");
-        SetListeningMode(listening_mode_);
-        return;
-    }
-
-    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-    SetDeviceState(kDeviceStateIdle);
-    const unsigned delay_seconds = network_.RetryAfterFailure(esp_timer_get_time());
-    ESP_LOGW(TAG, "WebSocket reconnect failed; next attempt in %u seconds", delay_seconds);
+    ConnectAudioChannel(true, [this](bool opened) {
+        if (GetDeviceState() != kDeviceStateConnecting) return;
+        if (opened) {
+            network_.Reconnected();
+            ESP_LOGI(TAG, "WebSocket reconnected; resuming microphone listening");
+            SetListeningMode(listening_mode_);
+            return;
+        }
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        conversation_result_ = AudioActivityResult::Failed;
+        SetDeviceState(kDeviceStateIdle);
+        if (network_.ReconnectPending()) {
+            const unsigned delay_seconds = network_.RetryAfterFailure(esp_timer_get_time());
+            ESP_LOGW(TAG, "WebSocket reconnect failed; next attempt in %u seconds", delay_seconds);
+        }
+    });
 }
 
 void Application::HandleActivationDoneEvent() {
@@ -869,6 +874,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
     protocol_->OnConnected([this]() { Schedule([this]() { DismissAlert(); }); });
 
     protocol_->OnNetworkError([this](const std::string& message) {
+        if (connection_attempt_.RecordError(message)) return;
         SetLastErrorMessage(message);
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
@@ -884,7 +890,8 @@ void Application::InitializeProtocol(bool use_mqtt) {
         const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
         if (is_websocket_protocol_) remote_mcp_generation_.store(generation);
         Schedule([this, codec, generation]() {
-            if (!protocol_ || protocol_->connection_generation() != generation) return;
+            if (!protocol_ || protocol_->connection_generation() != generation ||
+                !protocol_->IsAudioChannelOpened() || connection_attempt_.Canceling()) return;
             auto& board = Board::GetInstance();
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             // WebSocket uses this callback after server hello; unlike MQTT it
@@ -1145,7 +1152,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
                         [this, generation](const std::string& response) {
                             Schedule([this, generation, response]() {
                                 if (!protocol_ || protocol_->connection_generation() != generation ||
-                                    !protocol_->IsAudioChannelOpened()) return;
+                                    !protocol_->IsAudioChannelOpened() || connection_attempt_.Canceling()) return;
                                 protocol_->SendMcpMessage(response);
                                 if (mcp_broadcast_callback_) mcp_broadcast_callback_(response);
                             });
@@ -1207,7 +1214,8 @@ void Application::HandleAudioChannelClosedEvent() {
         closure = audio_channel_closure_;
         audio_channel_closure_ = {};
     }
-    if (!closure.pending || !protocol_ || protocol_->connection_generation() != closure.generation) return;
+    if (!closure.pending || connection_attempt_.Busy() || !protocol_ ||
+        protocol_->connection_generation() != closure.generation) return;
     // A queued event or one using a different transport does not own this
     // close notification. Local PCM never owns a network transport.
     const auto event = speech_event_.Current();
@@ -1266,6 +1274,7 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 
 void Application::HandleToggleChatEvent() {
     if (low_battery_mode_.load()) return;
+    if (connection_attempt_.Busy() && GetDeviceState() == kDeviceStateIdle) return;
     if (DeferForWakeReply(DeferredWakeReplyAction::Toggle)) return;
     auto state = GetDeviceState();
 
@@ -1294,7 +1303,7 @@ void Application::HandleToggleChatEvent() {
 
     if (state == kDeviceStateIdle) {
         ListeningMode mode = GetDefaultListeningMode();
-        if (!protocol_->IsAudioChannelOpened()) {
+        if (!AudioChannelReady()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode); });
@@ -1304,7 +1313,7 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
     }
 }
 
@@ -1319,22 +1328,22 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error)
-            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    ConnectAudioChannel(false, [this, mode](bool opened) {
+        if (GetDeviceState() != kDeviceStateConnecting) return;
+        if (!opened) {
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            conversation_result_ = AudioActivityResult::Failed;
             SetDeviceState(kDeviceStateIdle);
             return;
         }
-    }
-
-    network_.CancelReconnect();
-    SetListeningMode(mode);
+        network_.CancelReconnect();
+        SetListeningMode(mode);
+    });
 }
 
 void Application::HandleStartListeningEvent() {
     if (low_battery_mode_.load()) return;
+    if (connection_attempt_.Busy() && GetDeviceState() == kDeviceStateIdle) return;
     if (DeferForWakeReply(DeferredWakeReplyAction::Start)) return;
     auto state = GetDeviceState();
 
@@ -1358,7 +1367,7 @@ void Application::HandleStartListeningEvent() {
     }
 
     if (state == kDeviceStateIdle) {
-        if (!protocol_->IsAudioChannelOpened()) {
+        if (!AudioChannelReady()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
@@ -1385,6 +1394,10 @@ void Application::HandleStopListeningEvent() {
         audio_service_.EnableAudioTesting(false);
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
+    } else if (state == kDeviceStateConnecting && connection_attempt_.Busy() && !IsAnnouncementActive()) {
+        conversation_result_ = AudioActivityResult::Canceled;
+        network_.CancelReconnect();
+        CancelConnecting();
     } else if (state == kDeviceStateListening) {
         if (protocol_) {
             protocol_->SendStopListening();
@@ -1434,7 +1447,7 @@ void Application::HandleWakeWordDetectedEvent() {
         pending_wake_word_since_us_ = pending_wake_word_greeting_.empty() ? 0 : esp_timer_get_time();
         wake_word_after_announcement_ = wake_word;
         wake_word_handoff_pending_ = true;
-        if (protocol_->IsAudioChannelOpened()) protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
+        if (AudioChannelReady()) protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
         FinishAnnouncement("canceled_wake_word");
         return;
     }
@@ -1466,7 +1479,7 @@ void Application::HandleWakeWordDetectedEvent() {
         } else {
             wake_word_after_announcement_ = wake_word;
             wake_word_handoff_pending_ = true;
-            if (protocol_->IsAudioChannelOpened()) protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
+            if (AudioChannelReady()) protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
             FinishAnnouncement("canceled_wake_word");
             return;
         }
@@ -1556,7 +1569,7 @@ void Application::TickWakeReplyPreparation() {
         return waiting("waiting_startup");
     if (!network_.Connected() || !is_websocket_protocol_ || !protocol_)
         return waiting("waiting_network");
-    if (network_.ReconnectPending() || wake_word_handoff_pending_ ||
+    if (connection_attempt_.Busy() || network_.ReconnectPending() || wake_word_handoff_pending_ ||
         deferred_wake_reply_action_.load() != DeferredWakeReplyAction::None ||
         GetDeviceState() != kDeviceStateIdle || IsAnnouncementActive())
         return waiting("waiting_conversation");
@@ -1588,8 +1601,8 @@ void Application::TickWakeReplyPreparation() {
 }
 
 bool Application::PlayWakeReply(const std::string& wake_word) {
-    if (!stackchan_wake_reply_play_allowed || !stackchan_wake_reply_play_allowed() ||
-        !protocol_ || protocol_->IsAudioChannelOpened()) return false;
+    if (connection_attempt_.Busy() || !stackchan_wake_reply_play_allowed || !stackchan_wake_reply_play_allowed() ||
+        !protocol_ || AudioChannelReady()) return false;
     wake_reply::Ready ready;
     {
         // Do not hold this mutex while touching the LVGL display.
@@ -1626,6 +1639,11 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup) {
     if (low_battery_mode_.load()) return;
+    if (connection_attempt_.Busy()) {
+        wake_word_after_announcement_ = wake_word;
+        wake_word_handoff_pending_ = true;
+        return;
+    }
     // Main task only: either a new idle wake or the drained local reply.
     const bool local_reply_handoff = skip_popup && GetDeviceState() == kDeviceStateSpeaking &&
         wake_word_handoff_pending_.load();
@@ -1647,7 +1665,7 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_po
         return;
     }
 
-    if (!protocol_->IsAudioChannelOpened()) {
+    if (!AudioChannelReady()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
         if (!Schedule([this, wake_word, skip_popup]() { ContinueWakeWordInvoke(wake_word, skip_popup); })) {
@@ -1671,17 +1689,19 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, bool skip
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error), and
-            // wake word detection is re-enabled by the idle state handler.
-            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    ConnectAudioChannel(false, [this, wake_word, skip_popup](bool opened) {
+        if (GetDeviceState() != kDeviceStateConnecting) return;
+        if (!opened) {
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            conversation_result_ = AudioActivityResult::Failed;
             SetDeviceState(kDeviceStateIdle);
             return;
         }
-    }
+        CompleteWakeWordInvoke(wake_word, skip_popup);
+    });
+}
 
+void Application::CompleteWakeWordInvoke(const std::string& wake_word, bool skip_popup) {
     network_.CancelReconnect();
     ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=wake_connected managed_id=%lu",
              static_cast<unsigned long>(conversation_activity_.generation));
@@ -1732,7 +1752,8 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(!low_battery_mode_.load());
-            if (!wake_word_handoff_pending_.load() && !IsAnnouncementActive())
+            if (connection_attempt_.Busy()) CancelConnecting();
+            if (!connection_attempt_.Busy() && !wake_word_handoff_pending_.load() && !IsAnnouncementActive())
                 EndConversationActivity(conversation_result_);
             break;
         case kDeviceStateConnecting:
@@ -1922,7 +1943,7 @@ void Application::ConfigureWakeWordForListening() {
 }
 
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
-    if (GetDeviceState() != kDeviceStateIdle || IsAnnouncementActive() || notify_player_.IsBusy()) {
+    if (connection_attempt_.Busy() || GetDeviceState() != kDeviceStateIdle || IsAnnouncementActive() || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
     }
@@ -2047,12 +2068,12 @@ bool Application::SetLowBatteryMode(bool active) {
             audio_service_.EnableWakeWordDetection(false);
             const auto state = GetDeviceState();
             if (IsAnnouncementActive()) {
-                if (protocol_ && protocol_->IsAudioChannelOpened())
+                if (protocol_ && AudioChannelReady())
                     protocol_->SendAbortSpeaking(kAbortReasonNone);
                 FinishAnnouncement("canceled_low_battery");
             } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening ||
                        state == kDeviceStateConnecting) {
-                if (protocol_ && protocol_->IsAudioChannelOpened())
+                if (protocol_ && AudioChannelReady())
                     protocol_->SendAbortSpeaking(kAbortReasonNone);
                 audio_service_.ResetDecoder();
                 CloseQuietConversation();
@@ -2062,7 +2083,7 @@ bool Application::SetLowBatteryMode(bool active) {
             low_battery_prepared_.store(true);
         } else {
             if (speech_event_.CurrentKind() == AnnouncementKind::LowBattery) {
-                if (protocol_ && protocol_->IsAudioChannelOpened())
+                if (protocol_ && AudioChannelReady())
                     protocol_->SendAbortSpeaking(kAbortReasonNone);
                 FinishAnnouncement("canceled_external_power");
             }
@@ -2088,7 +2109,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
     // All standalone sources share one audio-transport admission gate.
     // Never let an announcement reset a decoder while a chime, sound effect,
     // conversation, or another announcement is still playing.
-    if (!kind || !text || !text[0] || std::strlen(text) > 512 ||
+    if (connection_attempt_.Busy() || !kind || !text || !text[0] || std::strlen(text) > 512 ||
         !is_websocket_protocol_ || !protocol_ ||
         GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy() ||
         !audio_service_.IsPlaybackIdle()) {
@@ -2156,7 +2177,16 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
                 return;
             }
             LogMemorySnapshot("before_announcement_ws");
-            const bool opened = protocol_->IsAudioChannelOpened() || protocol_->OpenAudioChannel();
+            ConnectAudioChannel(false, [this, id, requested, kind, message](bool opened) {
+            if (!speech_event_.Matches(id)) return;
+            if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
+                FinishAnnouncement("canceled_mode_changed", id);
+                return;
+            }
+            if (GetDeviceState() != kDeviceStateConnecting) {
+                FinishAnnouncement("canceled_state_changed", id);
+                return;
+            }
             if (opened) {
                 speech_event_.BindTransport(id, protocol_->connection_generation());
                 weather_log_generation_.store(requested == AnnouncementKind::WeatherChange
@@ -2174,6 +2204,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
             ESP_LOGI(TAG, "[SPEECH] kind=%s phase=sent managed_id=%lu transport=ws12800 session=%s",
                      kind.c_str(), static_cast<unsigned long>(speech_event_.Current().activity.generation),
                      protocol_->session_id().c_str());
+            });
         })) FinishAnnouncement("queue_failed", id);
     })) {
         const auto event = speech_event_.Current();
@@ -2206,6 +2237,11 @@ void Application::ReleaseSpeechEvent(const SpeechEventSlot<AnnouncementKind>::Sn
 void Application::FinishAnnouncement(const char* result, uint32_t expected_id) {
     const auto event = speech_event_.Current();
     if (!event.id || (expected_id && event.id != expected_id)) return;
+    if (connection_attempt_.Busy() && event.phase == SpeechEventPhase::Connecting) {
+        if (connection_speech_finish_.empty()) connection_speech_finish_ = result;
+        CancelConnecting();
+        return;
+    }
     // An accepted but not started event has acquired no audio/transport.
     // Releasing it must not alter a different conversation or notification.
     if (event.phase == SpeechEventPhase::Queued) {
@@ -2225,7 +2261,7 @@ void Application::FinishAnnouncement(const char* result, uint32_t expected_id) {
     }
     tts_stop_pending_ = false;
     announcement_subtitles_linger_ = true;
-    if (!local && protocol_) protocol_->CloseAudioChannel();
+    if (!local && protocol_) CloseAudioChannel();
     ClearPendingTtsAudio();
     if (!completed) audio_service_.ResetDecoder();
     if (!local) Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -2270,7 +2306,7 @@ void Application::CloseQuietConversation() {
     network_.CancelReconnect();
     pending_listening_start_ = false;
     ESP_LOGI(TAG, "[QUIET] current conversation ended");
-    if (protocol_) protocol_->CloseAudioChannel();
+    if (protocol_) CloseAudioChannel();
     SetDeviceState(kDeviceStateIdle);
 }
 
@@ -2292,7 +2328,7 @@ void Application::FinishConversationPlayback() {
                                      audio_service_.IsAudioProcessorRunning();
         if (SetDeviceState(listening_mode_ == kListeningModeManualStop
                                ? kDeviceStateIdle : kDeviceStateListening) &&
-            notify_realtime && protocol_->IsAudioChannelOpened()) {
+            notify_realtime && AudioChannelReady()) {
             // The active realtime processor bypasses StartListeningAudio()
             // on entry to Listening, so acknowledge playback without resetting it.
             protocol_->SendStartListening(listening_mode_);
@@ -2302,7 +2338,7 @@ void Application::FinishConversationPlayback() {
 
 void Application::RequestQuietFarewell() {
     quiet_farewell_on_listen_ = false;
-    if (!is_websocket_protocol_ || !protocol_ || !protocol_->IsAudioChannelOpened()) return;
+    if (!is_websocket_protocol_ || !protocol_ || !AudioChannelReady()) return;
     // The existing conversation socket owns the farewell and its playback boundary.
     // This is not a standalone speech event and never opens a second socket.
     if (protocol_->SendAnnouncement("quiet_farewell", "scheduled"))
@@ -2315,7 +2351,7 @@ void Application::QuietModeStarted(bool voice_command) {
     Schedule([this, voice_command]() {
         const auto kind = speech_event_.CurrentKind();
         if (IsQuietBackground(kind)) {
-            if (protocol_ && protocol_->IsAudioChannelOpened())
+            if (protocol_ && AudioChannelReady())
                 protocol_->SendAbortSpeaking(kAbortReasonNone);
             FinishAnnouncement("canceled_quiet");
             return;
@@ -2351,7 +2387,7 @@ bool Application::CancelAnnouncement(const SpeechEventReceipt& receipt) {
     return Schedule([this, id]() {
         const auto event = speech_event_.Current();
         if (event.id != id || event.kind == AnnouncementKind::WakeReply) return;
-        if (event.phase != SpeechEventPhase::Queued && protocol_ && protocol_->IsAudioChannelOpened())
+        if (event.phase != SpeechEventPhase::Queued && protocol_ && AudioChannelReady())
             protocol_->SendAbortSpeaking(kAbortReasonNone);
         FinishAnnouncement("canceled", id);
     });
@@ -2364,7 +2400,7 @@ void Application::CancelSleepAnnouncement() {
     if (event.kind != AnnouncementKind::Snore && event.kind != AnnouncementKind::SleepTalk) return;
     Schedule([this, id = event.id]() {
         if (!speech_event_.Matches(id)) return;
-        if (protocol_ && protocol_->IsAudioChannelOpened())
+        if (protocol_ && AudioChannelReady())
             protocol_->SendAbortSpeaking(kAbortReasonNone);
         FinishAnnouncement("canceled", id);
     });
@@ -2557,7 +2593,7 @@ void Application::AbortSpeaking(AbortReason reason) {
     if (event.id) {
         Schedule([this, id = event.id, reason]() {
             if (!speech_event_.Matches(id)) return;
-            if (protocol_ && protocol_->IsAudioChannelOpened()) protocol_->SendAbortSpeaking(reason);
+            if (protocol_ && AudioChannelReady()) protocol_->SendAbortSpeaking(reason);
             FinishAnnouncement("canceled", id);
         });
         return;
@@ -2568,7 +2604,7 @@ void Application::AbortSpeaking(AbortReason reason) {
     ReportTtsDiagnostics("abort", true);
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
-    if (protocol_) {
+    if (protocol_ && !connection_attempt_.Busy()) {
         protocol_->SendAbortSpeaking(reason);
     }
 }
@@ -2583,13 +2619,22 @@ ListeningMode Application::GetDefaultListeningMode() const {
 }
 
 void Application::Reboot() {
+    if (connection_attempt_.Busy()) {
+        // Do not destroy a protocol while its connection worker still owns it.
+        Schedule([this]() {
+            if (!connection_attempt_.Busy()) { Reboot(); return; }
+            connection_reboot_pending_ = true;
+            CancelConnecting();
+        });
+        return;
+    }
     ESP_LOGI(TAG, "Rebooting...");
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
     }
     // Disconnect the audio channel
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->CloseAudioChannel();
+    if (protocol_ && AudioChannelReady()) {
+        CloseAudioChannel();
     }
     protocol_.reset();
     audio_service_.Stop();
@@ -2616,9 +2661,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     }
 
     // Close audio channel if it's open
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+    if (protocol_ && AudioChannelReady()) {
         ESP_LOGI(TAG, "Closing audio channel before firmware upgrade");
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
     }
     ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", upgrade_url.c_str());
 
@@ -2698,19 +2743,19 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     } else if (state == kDeviceStateListening) {
         Schedule([this]() {
             if (protocol_) {
-                protocol_->CloseAudioChannel();
+                CloseAudioChannel();
             }
         });
     }
 }
 
 bool Application::CanEnterSleepMode() {
-    if (wake_reply_cache_.Busy() || wake_reply_cache_.Saving()) return false;
+    if (connection_attempt_.Busy() || wake_reply_cache_.Busy() || wake_reply_cache_.Saving()) return false;
     if (GetDeviceState() != kDeviceStateIdle) {
         return false;
     }
 
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+    if (protocol_ && AudioChannelReady()) {
         return false;
     }
 
@@ -2729,7 +2774,7 @@ void Application::RegisterMcpBroadcastCallback(std::function<void(const std::str
 void Application::SendMcpMessage(const std::string& payload) {
     // Always schedule to run in main task for thread safety
     Schedule([this, payload]() {
-        if (protocol_) {
+        if (protocol_ && (!connection_attempt_.Busy() || (!connection_attempt_.Canceling() && protocol_->IsAudioChannelOpened()))) {
             protocol_->SendMcpMessage(payload);
         }
         if (mcp_broadcast_callback_) {
@@ -2759,8 +2804,9 @@ void Application::SetAecMode(AecMode mode) {
         }
 
         // If the AEC mode is changed, close the audio channel
-        if (protocol_ && protocol_->IsAudioChannelOpened()) {
-            protocol_->CloseAudioChannel();
+        if (protocol_ && (connection_attempt_.Busy() || AudioChannelReady())) {
+            if (IsAnnouncementActive() && connection_attempt_.Busy()) FinishAnnouncement("canceled_aec_changed");
+            else CloseAudioChannel();
         }
     });
 }
@@ -2768,15 +2814,108 @@ void Application::SetAecMode(AecMode mode) {
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
 
 void Application::ResetProtocol() {
-    Schedule([this]() {
-        if (GetDeviceState() == kDeviceStateNotifying) {
-            StopNotification();
-        }
+    Schedule([this]() { ResetProtocolOnMain(); });
+}
+
+void Application::ResetProtocolOnMain() {
+    if (connection_attempt_.Busy()) {
+        connection_reset_pending_ = true;
         if (IsAnnouncementActive()) FinishAnnouncement("canceled_protocol_reset");
-        else if (protocol_ && protocol_->IsAudioChannelOpened()) protocol_->CloseAudioChannel();
-        // Reset protocol
-        network_.CancelReconnect();
-        is_websocket_protocol_ = false;
-        protocol_.reset();
-    });
+        else CancelConnecting();
+        return;
+    }
+    if (GetDeviceState() == kDeviceStateNotifying) StopNotification();
+    if (IsAnnouncementActive()) FinishAnnouncement("canceled_protocol_reset");
+    else if (protocol_ && AudioChannelReady()) CloseAudioChannel();
+    network_.CancelReconnect();
+    is_websocket_protocol_ = false;
+    protocol_.reset();
+}
+
+bool Application::AudioChannelReady() const {
+    return !connection_attempt_.Busy() && protocol_ && protocol_->IsAudioChannelOpened();
+}
+
+void Application::CancelConnecting() {
+    if (!connection_attempt_.Busy()) return;
+    connection_attempt_.Cancel();
+    if (protocol_ && is_websocket_protocol_)
+        static_cast<WebsocketProtocol*>(protocol_.get())->WakeOpenWait();
+}
+
+void Application::CloseAudioChannel(bool send_goodbye) {
+    if (connection_attempt_.Busy()) {
+        CancelConnecting();
+        return;
+    }
+    if (protocol_) protocol_->CloseAudioChannel(send_goodbye);
+}
+
+void Application::ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continuation continuation) {
+    if (!protocol_) { continuation(false); return; }
+    if (connection_attempt_.Busy()) {
+        ESP_LOGW(TAG, "[WS_CONNECT] duplicate connection request ignored");
+        return;
+    }
+    if (!reconnect && AudioChannelReady()) { continuation(true); return; }
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+    if (is_websocket_protocol_) {
+        connection_reconnect_ = reconnect;
+        if (!connection_attempt_.Begin(std::move(continuation))) return;
+        // Settings/headers may read NVS. Keep this short-lived worker on an
+        // internal stack; do not move flash-accessing code into PSRAM.
+        const auto created = xTaskCreate([](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            auto* ws = static_cast<WebsocketProtocol*>(app->protocol_.get());
+            const bool opened = ws->OpenCancelable(!app->connection_reconnect_, app->connection_attempt_.CancelFlag());
+            app->connection_attempt_.Publish(opened);
+            xEventGroupSetBits(app->event_group_, MAIN_EVENT_CONNECTION_DONE);
+            vTaskDelete(nullptr);
+        }, "ws_connect", 8192, this, 3, nullptr);
+        if (created != pdPASS) {
+            ESP_LOGE(TAG, "[WS_CONNECT] worker allocation failed");
+            connection_attempt_.Publish(false);
+            xEventGroupSetBits(event_group_, MAIN_EVENT_CONNECTION_DONE);
+        }
+        return;
+    }
+#endif
+    // Keep the established MQTT and other boards' synchronous behavior.
+    const bool opened = reconnect && is_websocket_protocol_
+        ? static_cast<WebsocketProtocol*>(protocol_.get())->ReconnectAudioChannel()
+        : protocol_->OpenAudioChannel();
+    continuation(opened);
+}
+
+void Application::HandleConnectionDone() {
+    ConnectionAttempt::Completion result;
+    if (!connection_attempt_.Take(result)) return;
+    const bool reboot = std::exchange(connection_reboot_pending_, false);
+    const bool reset = std::exchange(connection_reset_pending_, false);
+    const auto speech_finish = std::exchange(connection_speech_finish_, std::string{});
+    const bool canceled = result.canceled || reset || reboot || !speech_finish.empty() ||
+                          GetDeviceState() != kDeviceStateConnecting;
+    const bool opened = !canceled && result.opened && AudioChannelReady();
+    ESP_LOGI(TAG, "[WS_CONNECT] phase=finished opened=%d canceled=%d", opened, canceled);
+    if (canceled) {
+        CloseAudioChannel(false);
+        if (IsAnnouncementActive()) {
+            FinishAnnouncement(speech_finish.empty() ? "canceled_connection" : speech_finish.c_str());
+        } else {
+            if (conversation_result_ == AudioActivityResult::Completed)
+                conversation_result_ = AudioActivityResult::Canceled;
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            if (GetDeviceState() == kDeviceStateConnecting) SetDeviceState(kDeviceStateIdle);
+            else if (GetDeviceState() == kDeviceStateIdle && !wake_word_handoff_pending_)
+                EndConversationActivity(conversation_result_);
+        }
+    } else {
+        result.continuation(opened);
+        if (!opened && !result.error.empty()) {
+            SetLastErrorMessage(result.error);
+            xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+        }
+    }
+    if (reset) ResetProtocolOnMain();
+    if (reboot) Reboot();
 }

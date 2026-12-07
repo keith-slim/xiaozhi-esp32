@@ -25,6 +25,7 @@
 #include "conversation_remark_gate.h"
 #include "speech_event_lifecycle.h"
 #include "network_manager.h"
+#include "connection_attempt.h"
 #include "main_task_queue.h"
 #include "notify/notify_player.h"
 
@@ -46,6 +47,7 @@
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
 #define MAIN_EVENT_AUDIO_CHANNEL_CLOSED (1 << 15)
 #define MAIN_EVENT_WAKE_REPLY_READY      (1 << 16)
+#define MAIN_EVENT_CONNECTION_DONE       (1 << 17)
 
 enum AecMode {
     kAecOff,
@@ -206,6 +208,17 @@ private:
     std::atomic<uint32_t> dropped_main_tasks_{0};
     std::atomic<bool> playback_queue_overflow_{false};
     std::unique_ptr<Protocol> protocol_;
+    ConnectionAttempt connection_attempt_;
+    bool connection_reconnect_ = false; // immutable while worker owns attempt
+    std::string connection_speech_finish_; // main task, deferred until transport is closed
+    bool connection_reset_pending_ = false;
+    bool connection_reboot_pending_ = false;
+    void ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continuation continuation);
+    void HandleConnectionDone();
+    void CancelConnecting();
+    void CloseAudioChannel(bool send_goodbye = true);
+    bool AudioChannelReady() const;
+    void ResetProtocolOnMain();
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
@@ -320,6 +333,7 @@ private:
     void BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
     bool SetDeviceStateInternal(DeviceState state, bool local_reply_handoff);
     void ContinueWakeWordInvoke(const std::string& wake_word, bool skip_popup = false);
+    void CompleteWakeWordInvoke(const std::string& wake_word, bool skip_popup);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();

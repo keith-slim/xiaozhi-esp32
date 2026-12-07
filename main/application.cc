@@ -13,6 +13,7 @@
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+#include "task_memory.h"
 #include <esp_app_desc.h>
 #if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
 #include <stackchan/config/server_boot_policy.h>
@@ -160,9 +161,10 @@ void Application::ClearConversationRemark() {
 }
 
 std::string Application::TakeDueConversationRemark(bool eligible, bool quiet) {
-    return conversation_.TakeRemark(esp_timer_get_time() / 1000,
-        eligible && GetDeviceState() == kDeviceStateIdle && !IsAnnouncementActive() &&
-        !wake_word_handoff_pending_.load(), quiet);
+    return conversation_.TakeRemark(esp_timer_get_time() / 1000, [this, eligible] {
+        return eligible && GetDeviceState() == kDeviceStateIdle && !IsAnnouncementActive() &&
+            !wake_word_handoff_pending_.load() && !ConnectionReserved();
+    }, quiet);
 }
 
 void Application::Initialize() {
@@ -1141,7 +1143,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     // Inventory replies can arrive during the hello handoff;
                     // send on the main task only if the same socket is open.
                     auto current = [this, generation]() {
-                        return generation != 0 && remote_mcp_generation_.load() == generation;
+                        return generation != 0 && remote_mcp_generation_.load() == generation && !connection_attempt_.Canceling();
                     };
                     McpServer::GetInstance().ParseMessage(payload,
                         [this, generation](const std::string& response) {
@@ -1304,6 +1306,10 @@ void Application::HandleToggleChatEvent() {
             return;
         }
         SetListeningMode(mode);
+    } else if (state == kDeviceStateConnecting && connection_attempt_.Busy() && !IsAnnouncementActive()) {
+        conversation_.result = AudioActivityResult::Canceled;
+        network_.CancelReconnect();
+        CancelConnecting();
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
@@ -2696,20 +2702,18 @@ void Application::ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continu
         connection_reconnect_ = reconnect;
         if (!connection_attempt_.Begin(std::move(continuation))) return;
         static_cast<WebsocketProtocol*>(protocol_.get())->RetireTransportBeforeOpen();
-        // Settings/headers may read NVS. Keep this short-lived worker on an
-        // internal stack; do not move flash-accessing code into PSRAM.
-        const auto created = xTaskCreate([](void* arg) {
-            auto* app = static_cast<Application*>(arg);
-            auto* ws = static_cast<WebsocketProtocol*>(app->protocol_.get());
-            const bool opened = ws->OpenCancelable(!app->connection_reconnect_, app->connection_attempt_.CancelFlag());
-            app->connection_attempt_.Publish(opened);
-            xEventGroupSetBits(app->event_group_, MAIN_EVENT_CONNECTION_DONE);
-            vTaskDelete(nullptr);
-        }, "ws_connect", 8192, this, 3, nullptr);
-        if (created != pdPASS) {
-            ESP_LOGE(TAG, "[WS_CONNECT] worker allocation failed");
-            connection_attempt_.Publish(false);
-            xEventGroupSetBits(event_group_, MAIN_EVENT_CONNECTION_DONE);
+        // Same read-only handshake as the existing PSRAM wake-reply worker.
+        // Never perform NVS writes/commits in this worker. Use the established
+        // task creator/deleter; preserve the old synchronous path if allocation
+        // fails even after its internal-memory fallback.
+        const auto location = task_memory::CreatePreferPsram<Application, &Application::RunConnectionWorker>(
+            "ws_connect", 12 * 1024, this, 3, nullptr, true);
+        if (location == task_memory::StackLocation::Failed) {
+            ESP_LOGW(TAG, "[WS_CONNECT] worker allocation failed; synchronous fallback");
+            RunConnectionWorker();
+        } else {
+            ESP_LOGI(TAG, "[WS_CONNECT] phase=worker_started stack=%s bytes=%u",
+                     location == task_memory::StackLocation::Psram ? "PSRAM" : "INTERNAL", 12u * 1024u);
         }
         return;
     }
@@ -2719,6 +2723,17 @@ void Application::ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continu
         ? static_cast<WebsocketProtocol*>(protocol_.get())->ReconnectAudioChannel()
         : protocol_->OpenAudioChannel();
     continuation(opened);
+}
+
+void Application::RunConnectionWorker() {
+    auto* ws = static_cast<WebsocketProtocol*>(protocol_.get());
+    const bool opened = ws->OpenCancelable(!connection_reconnect_, connection_attempt_.CancelFlag());
+#if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
+    ESP_LOGI(TAG, "[WS_CONNECT] phase=worker_finished stack_free=%u",
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+#endif
+    connection_attempt_.Publish(opened);
+    xEventGroupSetBits(event_group_, MAIN_EVENT_CONNECTION_DONE);
 }
 
 void Application::HandleConnectionDone() {

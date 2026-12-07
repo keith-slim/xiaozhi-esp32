@@ -37,13 +37,14 @@ public:
         std::lock_guard<std::mutex> lock(remark_mutex_);
         remark_.Clear();
     }
-    void OnIdle(int64_t now_ms, int64_t delay_ms) {
+    void OnIdle(uint64_t now_ms, uint32_t delay_ms) {
         std::lock_guard<std::mutex> lock(remark_mutex_);
         remark_.OnIdle(now_ms, delay_ms);
     }
-    std::string TakeRemark(int64_t now_ms, bool eligible, bool quiet) {
+    template<class Eligible>
+    std::string TakeRemark(uint64_t now_ms, Eligible eligible, bool quiet) {
         std::lock_guard<std::mutex> lock(remark_mutex_);
-        return remark_.Take(now_ms, eligible, quiet);
+        return remark_.Take(now_ms, eligible(), quiet);
     }
     void ConfirmRemark() {
         std::lock_guard<std::mutex> lock(remark_mutex_);

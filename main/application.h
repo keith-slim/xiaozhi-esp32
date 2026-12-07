@@ -214,6 +214,7 @@ private:
     bool connection_reboot_pending_ = false;
     void ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continuation continuation);
     void HandleConnectionDone();
+    void RunConnectionWorker();
     void CancelConnecting();
     void CloseAudioChannel(bool send_goodbye = true);
     bool AudioChannelReady() const;

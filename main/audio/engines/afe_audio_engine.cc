@@ -396,13 +396,13 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
         }
     }
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * afe_channels;
+    // Preserve the AFE library's original base-pointer alignment for every
+    // feed. The output assembler, not the external AFE input API, is optimized.
     if (!chunk_size) return;
-    size_t consumed = 0;
-    while (input_buffer_.size() - consumed >= chunk_size) {
-        afe_iface_->feed(afe_data_, input_buffer_.data() + consumed);
-        consumed += chunk_size;
+    while (input_buffer_.size() >= chunk_size) {
+        afe_iface_->feed(afe_data_, input_buffer_.data());
+        input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
     }
-    if (consumed) input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + consumed);
 }
 
 void AfeAudioEngine::EnableWakeWordDetection(bool enable) {

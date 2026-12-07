@@ -11,6 +11,7 @@
 #include <model_path.h>
 
 #include "audio_codec.h"
+#include "audio_frame_buffer.h"
 
 class AudioEngine {
 public:
@@ -46,21 +47,8 @@ protected:
     // into a recycled buffer and compact the remainder once per feed.
     void EmitOutputFrames(std::vector<int16_t>& buffer, size_t frame_samples,
                           const std::function<void(std::vector<int16_t>&&)>& callback) {
-        if (!frame_samples || !callback) return;
-        size_t consumed = 0;
-        while (buffer.size() - consumed >= frame_samples) {
-            if (consumed == 0 && buffer.size() == frame_samples) {
-                callback(std::move(buffer));
-                buffer = TakeOutputBuffer();
-                buffer.reserve(frame_samples);
-                return;
-            }
-            auto frame = TakeOutputBuffer();
-            frame.assign(buffer.begin() + consumed, buffer.begin() + consumed + frame_samples);
-            callback(std::move(frame));
-            consumed += frame_samples;
-        }
-        if (consumed) buffer.erase(buffer.begin(), buffer.begin() + consumed);
+        if (!callback) return;
+        ::EmitAudioFrames(buffer, frame_samples, [this] { return TakeOutputBuffer(); }, callback);
     }
 private:
     std::vector<int16_t> TakeOutputBuffer() {

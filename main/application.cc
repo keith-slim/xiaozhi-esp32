@@ -438,10 +438,10 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SCHEDULE) {
-            std::unique_lock<std::mutex> lock(mutex_);
             // Keep this snapshot FIFO intact: TTS start, subtitles, phrase
             // boundaries and stop must not be reordered across dispatches.
             std::deque<MainTask> tasks;
+            std::unique_lock<std::mutex> lock(mutex_);
             tasks.swap(main_tasks_);
             lock.unlock();
             for (auto& task : tasks) {
@@ -2389,25 +2389,10 @@ void Application::SchedulePlaybackProgress(uint32_t generation, uint32_t played_
 }
 
 bool Application::EnqueueMainTask(MainTask task, bool playback_transition) {
-    static constexpr size_t kMaxMainTasks = 128;
-    static constexpr size_t kReservedPlaybackTasks = 8;
-    // Keep start/stop in the same FIFO as the subtitles, even when ordinary
-    // work has filled its allocation. Preserve the overall memory bound.
-    const size_t limit = kMaxMainTasks + (playback_transition ? kReservedPlaybackTasks : 0);
-    bool queued = false;
+    bool queued;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Only adjacent position updates of the same playback may merge.
-        // Never move a tick across a subtitle, phrase boundary, or start/stop.
-        if (task.playback_progress && !main_tasks_.empty() &&
-            main_tasks_.back().playback_progress &&
-            main_tasks_.back().generation == task.generation) {
-            main_tasks_.back().played_ms = std::max(main_tasks_.back().played_ms, task.played_ms);
-            queued = true;
-        } else if (main_tasks_.size() < limit) {
-            main_tasks_.push_back(std::move(task));
-            queued = true;
-        }
+        queued = main_task_queue::Append(main_tasks_, std::move(task), playback_transition);
     }
     if (!queued) {
         const uint32_t dropped = dropped_main_tasks_.fetch_add(1) + 1;

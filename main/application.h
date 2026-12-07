@@ -25,6 +25,7 @@
 #include "conversation_remark_gate.h"
 #include "speech_event_lifecycle.h"
 #include "network_manager.h"
+#include "main_task_queue.h"
 #include "notify/notify_player.h"
 
 // Main event bits
@@ -199,12 +200,7 @@ private:
     void ReportPlaybackQueueOverflow();
 
     std::mutex mutex_;
-    struct MainTask {
-        std::function<void()> callback;
-        uint32_t generation = 0;
-        uint32_t played_ms = 0;
-        bool playback_progress = false;
-    };
+    using MainTask = main_task_queue::Task;
     bool EnqueueMainTask(MainTask task, bool playback_transition);
     std::deque<MainTask> main_tasks_;
     std::atomic<uint32_t> dropped_main_tasks_{0};

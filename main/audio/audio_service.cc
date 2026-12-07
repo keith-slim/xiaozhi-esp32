@@ -281,6 +281,7 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
             esp_ae_rate_cvt_get_max_out_sample_num(input_resampler_, in_sample_num,
                                                    &output_samples);
             auto& resampled = input_resample_buffer_;
+            resampled.clear(); // preserve the old value-initialized scratch semantics
             resampled.resize(output_samples * codec_->input_channels());
             uint32_t actual_output = output_samples;
             esp_ae_rate_cvt_process(input_resampler_, (esp_ae_sample_t)data.data(), in_sample_num,
@@ -699,6 +700,7 @@ void AudioService::OpusCodecTask() {
                         esp_ae_rate_cvt_get_max_out_sample_num(output_resampler_, task.pcm.size(),
                                                                &target_size);
                         auto& resampled = resample_scratch;
+                        resampled.clear();
                         resampled.resize(target_size);
                         uint32_t actual_output = target_size;
                         esp_ae_rate_cvt_process(output_resampler_, (esp_ae_sample_t)task.pcm.data(),
@@ -783,16 +785,18 @@ void AudioService::OpusCodecTask() {
                     packet->payload.resize(out.encoded_bytes);
 
                     if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                        std::unique_ptr<AudioStreamPacket> dropped_packet;
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
                             /* Never let a full send queue stall encoding: stale realtime
                              * audio is useless to the server, so drop the oldest packet. */
                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
-                                RecycleSendPacket(std::move(audio_send_queue_.front()));
+                                dropped_packet = std::move(audio_send_queue_.front());
                                 audio_send_queue_.pop_front();
                             }
                             audio_send_queue_.push_back(std::move(packet));
                         }
+                        RecycleSendPacket(std::move(dropped_packet));
                         if (callbacks_.on_send_queue_available) {
                             callbacks_.on_send_queue_available();
                         }
@@ -874,6 +878,7 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     task.pcm = std::move(pcm);
 
     uint32_t dropped_total = 0;
+    std::vector<int16_t> dropped_pcm;
     {
         /* Push the task to the encode queue */
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -890,13 +895,14 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
          * congestion or a failed UDP send). */
         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
             if (audio_encode_queue_.front().type == kAudioTaskTypeEncodeToSendQueue)
-                RecyclePcm(encode_pcm_recycler_, std::move(audio_encode_queue_.front().pcm));
+                dropped_pcm = std::move(audio_encode_queue_.front().pcm);
             audio_encode_queue_.pop_front();
             dropped_total = ++debug_statistics_.encode_drop_count;
         }
         audio_encode_queue_.push_back(std::move(task));
         codec_work_cv_.notify_one();
     }
+    RecyclePcm(encode_pcm_recycler_, std::move(dropped_pcm));
 
     /* Log outside the lock (UART writes are slow and would starve the codec task),
      * at most once per second. */

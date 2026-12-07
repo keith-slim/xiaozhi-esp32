@@ -252,7 +252,9 @@ void AudioService::Stop() {
         wake_reply_offset_ = 0;
         audio_testing_queue_.clear();
         notify_drained = MarkPlaybackDrainedLocked();
-        audio_queue_cv_.notify_all();
+        codec_work_cv_.notify_all();
+        output_work_cv_.notify_all();
+        decode_space_cv_.notify_all();
     }
     if (notify_drained && callbacks_.on_playback_drained) {
         callbacks_.on_playback_drained();
@@ -294,7 +296,7 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     }
 
     /* Update the last input time */
-    last_input_time_ = std::chrono::steady_clock::now();
+    last_input_us_.store(esp_timer_get_time(), std::memory_order_relaxed);
     debug_statistics_.input_count++;
 
 #if CONFIG_USE_AUDIO_DEBUGGER
@@ -485,7 +487,7 @@ void AudioService::AudioInputTask() {
 void AudioService::AudioOutputTask() {
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(
+        output_work_cv_.wait(
             lock, [this]() { return wake_reply_pcm_ || !audio_playback_queue_.empty() || service_stopped_.load(); });
         if (service_stopped_.load()) {
             break;
@@ -507,11 +509,11 @@ void AudioService::AudioOutputTask() {
         } else {
             task = std::move(audio_playback_queue_.front());
             audio_playback_queue_.pop_front();
+            codec_work_cv_.notify_one(); // A playback slot is now available.
         }
         output_in_flight_ = true;
         const uint32_t generation = playback_generation_.load();
         const uint32_t diag_epoch = playback_diag_epoch_;
-        audio_queue_cv_.notify_all();
         lock.unlock();
 
         if (!codec_->output_enabled()) {
@@ -604,7 +606,7 @@ void AudioService::AudioOutputTask() {
         }
 
         /* Update the last output time */
-        last_output_time_ = std::chrono::steady_clock::now();
+        last_output_us_.store(esp_timer_get_time(), std::memory_order_relaxed);
         debug_statistics_.playback_count++;
 
         bool notify_drained = false;
@@ -629,11 +631,10 @@ void AudioService::AudioOutputTask() {
             }
             playback_diag_.last_output_us = output_finished;
         }
-        RecyclePcm(playback_pcm_recycler_, std::move(task.pcm));
         output_in_flight_ = false;
         notify_drained = MarkPlaybackDrainedLocked();
-        audio_queue_cv_.notify_all();
         lock.unlock();
+        RecyclePcm(playback_pcm_recycler_, std::move(task.pcm));
 
         if (notify_drained && callbacks_.on_playback_drained) {
             callbacks_.on_playback_drained();
@@ -653,7 +654,7 @@ void AudioService::OpusCodecTask() {
 #endif
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(lock, [this]() {
+        codec_work_cv_.wait(lock, [this]() {
             return service_stopped_.load() || !audio_encode_queue_.empty() ||
                    (!audio_decode_queue_.empty() &&
                     audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE);
@@ -670,7 +671,7 @@ void AudioService::OpusCodecTask() {
             decode_in_flight_ = true;
             const uint32_t generation = playback_generation_;
             const uint32_t diag_epoch = playback_diag_epoch_;
-            audio_queue_cv_.notify_all();
+            decode_space_cv_.notify_one();
             lock.unlock();
 
             AudioTask task;
@@ -727,14 +728,13 @@ void AudioService::OpusCodecTask() {
             }
             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
                 audio_playback_queue_.push_back(std::move(task));
-            } else {
-                RecyclePcm(playback_pcm_recycler_, std::move(task.pcm));
+                output_work_cv_.notify_one();
             }
             decode_in_flight_ = false;
             debug_statistics_.decode_count++;
             const bool notify_drained = MarkPlaybackDrainedLocked();
-            audio_queue_cv_.notify_all();
             lock.unlock();
+            RecyclePcm(playback_pcm_recycler_, std::move(task.pcm));
             if (notify_drained && callbacks_.on_playback_drained) {
                 callbacks_.on_playback_drained();
             }
@@ -744,7 +744,6 @@ void AudioService::OpusCodecTask() {
         if (!audio_encode_queue_.empty()) {
             auto task = std::move(audio_encode_queue_.front());
             audio_encode_queue_.pop_front();
-            audio_queue_cv_.notify_all();
             lock.unlock();
 
             auto packet = task.type == kAudioTaskTypeEncodeToSendQueue ? send_packet_recycler_.Take() : nullptr;
@@ -896,7 +895,7 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
             dropped_total = ++debug_statistics_.encode_drop_count;
         }
         audio_encode_queue_.push_back(std::move(task));
-        audio_queue_cv_.notify_all();
+        codec_work_cv_.notify_one();
     }
 
     /* Log outside the lock (UART writes are slow and would starve the codec task),
@@ -916,7 +915,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     const uint32_t generation = playback_generation_;
     if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
         if (wait) {
-            audio_queue_cv_.wait(lock, [this, generation]() {
+            decode_space_cv_.wait(lock, [this, generation]() {
                 return service_stopped_.load() || generation != playback_generation_ ||
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
@@ -929,7 +928,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     }
     playback_drained_notified_ = false;
     audio_decode_queue_.push_back(std::move(packet));
-    audio_queue_cv_.notify_all();
+    codec_work_cv_.notify_one();
     return true;
 }
 
@@ -956,7 +955,6 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
     }
     auto packet = std::move(audio_send_queue_.front());
     audio_send_queue_.pop_front();
-    audio_queue_cv_.notify_all();
     return packet;
 }
 
@@ -1069,7 +1067,8 @@ void AudioService::EnableAudioTesting(bool enable) {
         if (!audio_decode_queue_.empty()) {
             playback_drained_notified_ = false;
         }
-        audio_queue_cv_.notify_all();
+        codec_work_cv_.notify_one();
+        decode_space_cv_.notify_all();
     }
 }
 
@@ -1155,7 +1154,10 @@ void AudioService::ResetDecoder() {
         wake_reply_offset_ = 0;
         audio_testing_queue_.clear();
         notify_drained = MarkPlaybackDrainedLocked();
-        audio_queue_cv_.notify_all();
+        // Reset invalidates generation-bound producers even if no slot was popped.
+        codec_work_cv_.notify_one();
+        output_work_cv_.notify_one();
+        decode_space_cv_.notify_all();
     }
     if (notify_drained && callbacks_.on_playback_drained) {
         callbacks_.on_playback_drained();
@@ -1172,7 +1174,7 @@ bool AudioService::PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm) {
     wake_reply_pcm_ = std::move(pcm);
     wake_reply_offset_ = 0;
     playback_drained_notified_ = false;
-    audio_queue_cv_.notify_all();
+    output_work_cv_.notify_one();
     return true;
 }
 
@@ -1190,11 +1192,9 @@ bool AudioService::MarkPlaybackDrainedLocked() {
 }
 
 void AudioService::CheckAndUpdateAudioPowerState() {
-    auto now = std::chrono::steady_clock::now();
-    auto input_elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_input_time_).count();
-    auto output_elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_output_time_).count();
+    const int64_t now = esp_timer_get_time();
+    const auto input_elapsed = (now - last_input_us_.load(std::memory_order_relaxed)) / 1000;
+    const auto output_elapsed = (now - last_output_us_.load(std::memory_order_relaxed)) / 1000;
     if (input_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->input_enabled()) {
         // ADC continuous start/stop must run in the same task. Wake the audio
         // input task instead of closing the codec from the esp_timer task.

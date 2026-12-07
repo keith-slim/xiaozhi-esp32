@@ -201,7 +201,9 @@ private:
     TaskHandle_t audio_output_task_handle_ = nullptr;
     TaskHandle_t opus_codec_task_handle_ = nullptr;
     std::mutex audio_queue_mutex_;
-    std::condition_variable audio_queue_cv_;
+    // A single ownership mutex keeps generation/drain checks atomic.
+    // Separate wait channels wake only the task whose predicate changed.
+    std::condition_variable codec_work_cv_, output_work_cv_, decode_space_cv_;
     // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
     // decode queue. Both queues must share this capacity so swap() is valid.
     static constexpr size_t kAudioTestingPacketCapacity =
@@ -236,7 +238,7 @@ private:
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
     bool audio_engine_initialized_ = false;
-    bool voice_detected_ = false;
+    std::atomic<bool> voice_detected_{false};
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else
@@ -246,8 +248,7 @@ private:
     std::atomic<bool> audio_input_need_warmup_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
-    std::chrono::steady_clock::time_point last_input_time_;
-    std::chrono::steady_clock::time_point last_output_time_;
+    std::atomic<int64_t> last_input_us_{0}, last_output_us_{0};
 
     void AudioInputTask();
     void AudioOutputTask();

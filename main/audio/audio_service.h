@@ -89,6 +89,9 @@ struct AudioServiceCallbacks {
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+    // True means the board handles this regular TTS block through a nonblocking
+    // pre-write clock; retain the legacy callbacks for local audio/other boards.
+    std::function<bool(uint32_t generation, uint32_t played_ms)> on_speech_before_write;
     // Position of regular TTS audio actually submitted to the speaker, in milliseconds.
     std::function<void(uint32_t generation, uint32_t played_ms)> on_speech_playback_progress;
     // A new voiced region started after a sustained silence in the output PCM.

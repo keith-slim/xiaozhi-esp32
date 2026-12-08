@@ -211,6 +211,14 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
+    if (display->SupportsPcmSubtitleSync()) {
+        callbacks.on_speech_before_write = [this](uint32_t generation, uint32_t played_ms) {
+            if (!pcm_subtitle_active_.load() || GetDeviceState() != kDeviceStateSpeaking) return false;
+            pcm_subtitle_clock_.Publish(generation, played_ms);
+            xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
+            return true;
+        };
+    }
     callbacks.on_speech_playback_progress = [this](uint32_t generation, uint32_t played_ms) {
         if (GetDeviceState() != kDeviceStateSpeaking) return;
         SchedulePlaybackProgress(generation, played_ms);
@@ -458,6 +466,9 @@ void Application::Run() {
                 }
             }
         }
+
+        // Dispatch after queued TTS start/text and after the speaking UI transition.
+        if (bits & (MAIN_EVENT_SCHEDULE | MAIN_EVENT_STATE_CHANGED)) DispatchPcmSubtitleClock();
 
         if (bits & MAIN_EVENT_AUDIO_CHANNEL_CLOSED) {
             HandleAudioChannelClosedEvent();
@@ -1054,7 +1065,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     conversation_.tts_remark_session.clear();
                     aborted_ = false;
                     tts_stop_pending_ = false;
+                    pcm_subtitle_active_.store(Board::GetInstance().GetDisplay()->SupportsPcmSubtitleSync() &&
+                        event.kind != AnnouncementKind::WakeReply);
                     ActivateTtsPlayback();
+                    if (GetDeviceState() != kDeviceStateSpeaking) pcm_subtitle_active_.store(false);
                     if (event.id && GetDeviceState() == kDeviceStateSpeaking)
                         speech_event_.Advance(event.id, SpeechEventPhase::Playing);
                 }, true)) {
@@ -1131,8 +1145,9 @@ void Application::InitializeProtocol(bool use_mqtt) {
                             else if (!speech_id)
                                 RecordSpeechText(conversation_.activity, "conversation", message.c_str());
                         }
-                        display->AddTextGlyphs(glyphs, bpp);
-                        display->SetChatMessage("assistant", message.c_str());
+                        if (!glyphs.empty()) display->AddTextGlyphs(glyphs, bpp);
+                        else if (!display->SupportsPcmSubtitleSync()) display->AddTextGlyphs(glyphs, bpp);
+                        display->SetChatMessage(display->SupportsPcmSubtitleSync() ? "assistant_tts" : "assistant", message.c_str());
                     });
                 }
             }
@@ -1643,6 +1658,7 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
         if (!activity) return false;
         const auto id = speech_event_.Begin(AnnouncementKind::WakeReply, esp_timer_get_time(), nullptr, activity);
         if (!id) { FinishActivity(activity, AudioActivityResult::Skipped); return false; }
+        pcm_subtitle_active_.store(false);
         if (!audio_service_.PlayWakeReply(ready.pcm)) {
             ReleaseSpeechEvent(speech_event_.Current(), "playback_failed");
             return false;
@@ -1755,6 +1771,7 @@ void Application::CompleteWakeWordInvoke(const std::string& wake_word, bool skip
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    if (new_state != kDeviceStateSpeaking) pcm_subtitle_active_.store(false);
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
@@ -2269,6 +2286,8 @@ void Application::FinishAnnouncement(const char* result, uint32_t expected_id) {
         result = aborted_ ? "canceled" : "no_audio";
     const bool completed = std::strcmp(result, "completed") == 0;
     if (!local) {
+        if (completed) DispatchPcmSubtitleClock();
+        pcm_subtitle_active_.store(false);
         conversation_.ClearTtsAuthorization();
         ReportTtsDiagnostics(result, true);
     }
@@ -2317,6 +2336,8 @@ void Application::CloseQuietConversation() {
 }
 
 void Application::FinishConversationPlayback() {
+    if (!aborted_) DispatchPcmSubtitleClock();
+    pcm_subtitle_active_.store(false);
     if (!IsAnnouncementActive() && !aborted_ && !conversation_.tts_remark_session.empty() &&
         audio_service_.GetPlaybackDiagnostics().output > 0) {
         conversation_.ConfirmRemark();
@@ -2422,6 +2443,16 @@ void Application::ReportPlaybackQueueOverflow() {
 
 bool Application::ScheduleMainTask(std::function<void()>&& callback, bool playback_transition) {
     return EnqueueMainTask({std::move(callback)}, playback_transition);
+}
+
+void Application::DispatchPcmSubtitleClock() {
+    if (!pcm_subtitle_active_.load() || GetDeviceState() != kDeviceStateSpeaking ||
+        (xEventGroupGetBits(event_group_) & MAIN_EVENT_STATE_CHANGED)) return;
+    PcmSubtitleClock::Position position;
+    if (!pcm_subtitle_clock_.Take(position) ||
+        audio_service_.PlaybackGeneration() != position.generation) return;
+    const auto elapsed = std::to_string(position.played_ms);
+    Board::GetInstance().GetDisplay()->SetChatMessage("assistant_pcm", elapsed.c_str());
 }
 
 void Application::SchedulePlaybackProgress(uint32_t generation, uint32_t played_ms) {

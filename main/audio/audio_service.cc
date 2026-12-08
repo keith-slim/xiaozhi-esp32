@@ -515,6 +515,7 @@ void AudioService::AudioOutputTask() {
         output_in_flight_ = true;
         const uint32_t generation = playback_generation_.load();
         const uint32_t diag_epoch = playback_diag_epoch_;
+        const uint64_t before_write_samples = speech_output_samples_;
         lock.unlock();
 
         if (!codec_->output_enabled()) {
@@ -527,6 +528,13 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+        bool pcm_subtitle_clock = false;
+        const auto output_rate = codec_->output_sample_rate();
+        if (task.playback_id == 0 && !task.pcm.empty() && output_rate > 0 &&
+            generation == playback_generation_.load() && callbacks_.on_speech_before_write) {
+            pcm_subtitle_clock = callbacks_.on_speech_before_write(
+                generation, static_cast<uint32_t>(before_write_samples * 1000 / output_rate));
+        }
         const int64_t output_started = esp_timer_get_time();
         codec_->OutputData(task.pcm);
         const int64_t output_finished = esp_timer_get_time();
@@ -553,7 +561,7 @@ void AudioService::AudioOutputTask() {
             if (sample_rate > 0) {
                 const uint32_t played_ms =
                     static_cast<uint32_t>(total_samples * 1000 / sample_rate);
-                if (callbacks_.on_speech_playback_progress &&
+                if (!pcm_subtitle_clock && callbacks_.on_speech_playback_progress &&
                     (speech_last_progress_ms_ == 0 || played_ms - speech_last_progress_ms_ >= 180)) {
                     speech_last_progress_ms_ = played_ms;
                     callbacks_.on_speech_playback_progress(generation, played_ms);
@@ -585,7 +593,7 @@ void AudioService::AudioOutputTask() {
                                     static_cast<uint64_t>(sample_rate) * 120 / 1000 &&
                                 at_sample >= speech_last_pause_samples_ +
                                     static_cast<uint64_t>(sample_rate) * 700 / 1000 &&
-                                callbacks_.on_speech_phrase_boundary) {
+                                !pcm_subtitle_clock && callbacks_.on_speech_phrase_boundary) {
                                 speech_last_pause_samples_ = at_sample;
                                 callbacks_.on_speech_phrase_boundary(
                                     generation, static_cast<uint32_t>(at_sample * 1000 / sample_rate));

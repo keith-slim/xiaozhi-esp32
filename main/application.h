@@ -28,6 +28,7 @@
 #include "network_manager.h"
 #include "connection_attempt.h"
 #include "main_task_queue.h"
+#include "pcm_subtitle_clock.h"
 #include "tts_playback_controller.h"
 #include "notify/notify_player.h"
 
@@ -204,6 +205,9 @@ private:
 
     bool ScheduleMainTask(std::function<void()>&& callback, bool playback_transition);
     void SchedulePlaybackProgress(uint32_t generation, uint32_t played_ms);
+    void DispatchPcmSubtitleClock();
+    PcmSubtitleClock pcm_subtitle_clock_;
+    std::atomic<bool> pcm_subtitle_active_{false};
     void ReportPlaybackQueueOverflow();
 
     std::mutex mutex_;

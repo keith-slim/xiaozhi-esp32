@@ -24,6 +24,7 @@
 #include "device_state_machine.h"
 #include "conversation_session.h"
 #include "announcement_manager.h"
+#include "sleep_talk_transcript.h"
 #include "network_manager.h"
 #include "connection_attempt.h"
 #include "main_task_queue.h"
@@ -166,6 +167,12 @@ public:
     // Queue cancellation of the exact managed standalone event. Does not
     // interrupt ordinary conversation or a newer announcement.
     bool CancelAnnouncement(const SpeechEventReceipt& receipt);
+    sleep_transcript::Text TakeCompletedSleepTranscript(const SpeechEventReceipt& receipt) {
+        return sleep_transcript_.Take(receipt);
+    }
+    void DiscardSleepTranscript(const SpeechEventReceipt& receipt) {
+        sleep_transcript_.Discard(receipt);
+    }
     void CancelSleepAnnouncement(); // Never interrupts an ordinary conversation.
     uint8_t ActiveSleepAnnouncement() const; // 0=none, 1=snore, 2=sleep talk; only during TTS.
     // Match S3: dream speech does not need real-world clock or weather facts.
@@ -235,6 +242,7 @@ private:
     bool tts_stop_pending_ = false;  // Stay in speaking state until actual queued PCM drains.
     void ClearConversationRemark();
     announcement::Slot speech_event_;
+    sleep_transcript::Capture sleep_transcript_;
     AudioActivityToken notification_activity_; // main task only
     bool BeginConversationActivity();
     void EndConversationActivity(AudioActivityResult result);

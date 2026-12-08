@@ -1036,6 +1036,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
                 const bool normal = cJSON_IsString(speech_kind) &&
                     strcmp(speech_kind->valuestring, "conversation") == 0;
                 const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                const auto started_event = speech_event_.Current();
+                if (started_event.kind == AnnouncementKind::SleepTalk && generation &&
+                    started_event.transport_generation == generation)
+                    sleep_transcript_.Start(started_event.id);
                 PrepareTtsStart();
                 if (!ScheduleMainTask([this, normal, generation]() {
                     if (!protocol_ || protocol_->connection_generation() != generation) return;
@@ -1109,6 +1113,10 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     } else
                         ESP_LOGI(TAG, "<< %s", text->valuestring);
                     const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
+                    const auto caption_event = speech_event_.Current();
+                    if (caption_event.kind == AnnouncementKind::SleepTalk && generation &&
+                        caption_event.transport_generation == generation)
+                        sleep_transcript_.Append(caption_event.id, text->valuestring);
                     Schedule([this, display, generation, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         // A canceled/replaced transport cannot leave a queued
@@ -2125,11 +2133,13 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         if (activity.external) FinishActivity(activity, AudioActivityResult::Skipped);
         return false;
     }
+    if (requested == AnnouncementKind::SleepTalk && receipt)
+        sleep_transcript_.Begin(id, *receipt);
     if (wake_reply_cache_.Saving()) wake_reply_cache_.Cancel();
     ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued managed_id=%lu transport=ws12800 event=%lu", kind,
              static_cast<unsigned long>(activity.generation), static_cast<unsigned long>(id));
 
-    if (!Schedule([this, id, requested, kind = std::string(kind), message = std::string(text)]() {
+    if (!Schedule([this, id, requested, kind = std::string(kind), message = std::string(text)]() mutable {
         if (!speech_event_.Matches(id)) return;
         if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
             FinishAnnouncement("canceled_mode_changed", id);
@@ -2145,7 +2155,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         // socket, including standalone sleep talk and snoring.
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         // Publish CONNECTING before the potentially blocking WebSocket open.
-        if (!Schedule([this, id, requested, kind, message]() {
+        if (!Schedule([this, id, requested, kind = std::move(kind), message = std::move(message)]() mutable {
             if (!speech_event_.Matches(id)) return;
             if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
                 FinishAnnouncement("canceled_mode_changed", id);
@@ -2157,7 +2167,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
                 return;
             }
             LogMemorySnapshot("before_announcement_ws");
-            ConnectAudioChannel(false, [this, id, requested, kind, message](bool opened) {
+            ConnectAudioChannel(false, [this, id, requested, kind = std::move(kind), message = std::move(message)](bool opened) {
             if (!speech_event_.Matches(id)) return;
             if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
                 FinishAnnouncement("canceled_mode_changed", id);
@@ -2208,6 +2218,7 @@ void Application::ReleaseSpeechEvent(const SpeechEventSlot<AnnouncementKind>::Sn
     // End only the exact activity associated with this accepted speech slot.
     // Physical decoder/transport cleanup has already completed here.
     FinishActivity(event.activity, static_cast<AudioActivityResult>(static_cast<uint8_t>(outcome) - 1));
+    if (event.kind == AnnouncementKind::SleepTalk) sleep_transcript_.Finish(event.id, outcome);
     speech_event_.End(event.id, outcome);
 }
 

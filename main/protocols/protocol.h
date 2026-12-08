@@ -80,6 +80,7 @@ public:
     virtual void SendMcpMessage(const std::string& message);
     // Optional StackChan text-only utterance over the existing audio WebSocket.
     bool SendAnnouncement(const std::string& kind, const std::string& text);
+    bool SendAnnouncement(const std::string& kind, const char* text);
 
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;

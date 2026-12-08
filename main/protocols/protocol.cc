@@ -116,9 +116,13 @@ void Protocol::SendStopListening() {
 }
 
 bool Protocol::SendAnnouncement(const std::string& kind, const std::string& text) {
+    return SendAnnouncement(kind, text.c_str());
+}
+
+bool Protocol::SendAnnouncement(const std::string& kind, const char* text) {
     const auto message = NewMessage("speak");
-    return message && cJSON_AddStringToObject(message.get(), "kind", kind.c_str()) &&
-           cJSON_AddStringToObject(message.get(), "text", text.c_str()) && SendJson(message.get());
+    return text && message && cJSON_AddStringToObject(message.get(), "kind", kind.c_str()) &&
+           cJSON_AddStringToObject(message.get(), "text", text) && SendJson(message.get());
 }
 
 void Protocol::SendMcpMessage(const std::string& payload) {

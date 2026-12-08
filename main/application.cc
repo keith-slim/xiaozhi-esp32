@@ -2119,6 +2119,17 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         requested = AnnouncementKind::MonologueTest;
     }
 
+    // Dream context can be much longer than an ordinary fixed greeting.
+    // Retain its queued copy in PSRAM across the connection wait, without
+    // changing the allocation policy for any other announcement.
+    std::shared_ptr<char> dream_text;
+    if (requested == AnnouncementKind::DreamRemark) {
+        auto buffer = sleep_transcript::Allocate();
+        if (!buffer) return false;
+        std::memcpy(buffer.get(), text, std::strlen(text) + 1);
+        dream_text = std::move(buffer);
+    }
+
     // The same lifecycle owns every accepted standalone event and local reply.
     if (activity) {
         if (stackchan_audio_event_holds && !stackchan_audio_event_holds(activity.type, activity.generation, kActivitySpeech)) return false;
@@ -2139,7 +2150,9 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
     ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued managed_id=%lu transport=ws12800 event=%lu", kind,
              static_cast<unsigned long>(activity.generation), static_cast<unsigned long>(id));
 
-    if (!Schedule([this, id, requested, kind = std::string(kind), message = std::string(text)]() mutable {
+    if (!Schedule([this, id, requested, kind = std::string(kind),
+                   message = dream_text ? std::string{} : std::string(text),
+                   dream_text = std::move(dream_text)]() mutable {
         if (!speech_event_.Matches(id)) return;
         if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
             FinishAnnouncement("canceled_mode_changed", id);
@@ -2155,7 +2168,8 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
         // socket, including standalone sleep talk and snoring.
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         // Publish CONNECTING before the potentially blocking WebSocket open.
-        if (!Schedule([this, id, requested, kind = std::move(kind), message = std::move(message)]() mutable {
+        if (!Schedule([this, id, requested, kind = std::move(kind), message = std::move(message),
+                       dream_text = std::move(dream_text)]() mutable {
             if (!speech_event_.Matches(id)) return;
             if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
                 FinishAnnouncement("canceled_mode_changed", id);
@@ -2167,7 +2181,8 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
                 return;
             }
             LogMemorySnapshot("before_announcement_ws");
-            ConnectAudioChannel(false, [this, id, requested, kind = std::move(kind), message = std::move(message)](bool opened) {
+            ConnectAudioChannel(false, [this, id, requested, kind = std::move(kind), message = std::move(message),
+                                        dream_text = std::move(dream_text)](bool opened) {
             if (!speech_event_.Matches(id)) return;
             if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
                 FinishAnnouncement("canceled_mode_changed", id);
@@ -2183,7 +2198,8 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
                     ? protocol_->connection_generation() : 0);
             }
             if (!opened || !protocol_->SendAnnouncement(
-                    requested == AnnouncementKind::WeatherChange ? "monologue" : kind, message)) {
+                    requested == AnnouncementKind::WeatherChange ? "monologue" : kind,
+                    dream_text ? dream_text.get() : message.c_str())) {
                 LogMemorySnapshot("announcement_ws_failed");
                 ESP_LOGW(TAG, "[SPEECH] kind=%s phase=send_failed managed_id=%lu transport=ws12800", kind.c_str(),
                          static_cast<unsigned long>(speech_event_.Current().activity.generation));

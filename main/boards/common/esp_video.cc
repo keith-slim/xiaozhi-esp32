@@ -109,7 +109,7 @@ static void log_available_video_devices() {
 #define CAM_PRINT_FOURCC(pixelformat) (void)0;
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 
-EspVideo::EspVideo(const esp_video_init_config_t& config) {
+EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers) {
     if (esp_video_init(&config) != ESP_OK) {
         ESP_LOGE(TAG, "esp_video_init failed");
         return;
@@ -176,6 +176,13 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
              "VIDIOC_QUERYCAP: driver=%s, card=%s, bus_info=%s, version=0x%08lx, "
              "capabilities=0x%08lx, device_caps=0x%08lx",
              cap.driver, cap.card, cap.bus_info, cap.version, cap.capabilities, cap.device_caps);
+
+    if (before_buffers && !before_buffers(video_fd_)) {
+        ESP_LOGE(TAG, "Board camera format initialization failed; refusing capture");
+        close(video_fd_);
+        video_fd_ = -1;
+        return;
+    }
 
     struct v4l2_format format = {};
     format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;

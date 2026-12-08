@@ -30,6 +30,7 @@ protected:
     } frame_;
     std::recursive_mutex capture_mutex_;
     bool CaptureFrame(bool preview, int discard_frames);
+    int VideoFd() const { return video_fd_; }
 
 private:
     v4l2_pix_fmt_t sensor_format_ = 0;
@@ -49,7 +50,9 @@ private:
     std::thread encoder_thread_;
 
 public:
-    EspVideo(const esp_video_init_config_t& config);
+    // Optional board hook after opening the device, before format/buffer setup.
+    using BeforeBuffers = bool (*)(int fd);
+    EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers = nullptr);
     ~EspVideo() override;
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);

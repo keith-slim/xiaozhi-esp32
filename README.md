@@ -2,6 +2,52 @@
 
 (English | [中文](README_zh.md) | [日本語](README_ja.md))
 
+## StackChan integration — `tts-sync`
+
+This fork provides the pinned voice runtime for
+[StackChan / budoux](https://github.com/keith-slim/StackChan/tree/budoux),
+with the self-hosted
+[stackchan-ai-server / ja-localization](https://github.com/keith-slim/stackchan-ai-server/tree/ja-localization).
+It is separate from the upstream firmware described below. StackChan's
+`firmware/repos.json` controls the compatible dependency commit.
+
+- Audio: bounded PCM and outgoing Opus recycling, reusable resampler scratch,
+  shared AFE/Lite output-frame assembly, and targeted queue notifications.
+  Preserve queue capacities, Opus frame duration and playback generation checks.
+- Main loop: send at most eight packets per dispatch with a 10 ms soft budget;
+  merge only adjacent playback-progress notifications of the same generation,
+  preserving the order of subtitle, phrase and start/stop events.
+- WebSocket: StackChan connection attempts run in a short-lived worker with a
+  PSRAM-preferred stack; cancellation retains ownership until completion.
+  Hello timeout remains 15 seconds. Allocation failure uses the synchronous
+  path. TCP connect and socket destruction are not fully asynchronous.
+  MQTT and other boards retain their existing connection behavior.
+- Lifecycle: separate connection attempt, conversation session, announcement
+  policy and TTS ingress/diagnostics responsibilities. Existing speech receipts,
+  transport generations and audio drain checks remain authoritative.
+- Dream remarks: capture sleep-talk subtitle text by exact receipt, transfer
+  only after successful playback, and retain the queued dream context in
+  PSRAM without internal-RAM fallback. Use the existing `speak` message,
+  `kind=dream_remark`, and at most 512 UTF-8 bytes of dream/sleep-talk context.
+  Server-side generation requires
+  [`884e210`](https://github.com/keith-slim/stackchan-ai-server/commit/884e210004820ad7de831ddc9c4be4aa2ef100c9)
+  or compatible later support. Nap selection and physical speech-bubble
+  presentation are implemented in StackChan, not this dependency.
+
+Host regression tests (run from this repository with Python and host G++):
+
+```bash
+python -m unittest discover -s scripts/tests -p test_audio_efficiency.py
+python -m unittest discover -s scripts/tests -p test_connection_and_session.py
+```
+
+These tests cover the shared helpers and mocked lifecycle/TTS boundaries, not
+an ESP-IDF target build, real network behavior or hardware audio timing.
+Measure internal heap, largest free block, queue drops and playback timing on
+the physical device before drawing performance conclusions. See
+[StackChan firmware README](https://github.com/keith-slim/StackChan/blob/budoux/firmware/README.md)
+for the application-level behavior and deployment procedure.
+
 ## Introduction
 
 👉 [Human: Give AI a camera vs AI: Instantly finds out the owner hasn't washed hair for three days【bilibili】](https://www.bilibili.com/video/BV1bpjgzKEhd/)

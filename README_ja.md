@@ -2,6 +2,66 @@
 
 （日本語 | [中文](README_zh.md) | [English](README.md)）
 
+## StackChan向けフォーク（`tts-sync`）
+
+[StackChan / budoux](https://github.com/keith-slim/StackChan/tree/budoux)
+の音声ランタイムとして利用するフォークです。自前の
+[stackchan-ai-server / ja-localization](https://github.com/keith-slim/stackchan-ai-server/tree/ja-localization)
+と連携します。以下の本家プロジェクトの説明とは区別してください。
+StackChan側の `firmware/repos.json` が互換性のある依存コミットを指定します。
+
+### 音声処理・通信の効率化
+
+| 段階 | 実装内容 |
+| --- | --- |
+| 1 | PCM・送信用Opus・リサンプル用バッファの再利用、AFE/Liteの出力フレーム切り出し共通化 |
+| 2 | デコード・再生・キュー空き待ちの通知分離、ロック保持時間の短縮、共有処理時刻のアトミック化 |
+| 3 | 音声送信を1回最大8パケット・10msの目安で区切り、同一世代の隣接再生位置通知のみ集約 |
+| 4 | StackChanのWebSocket接続・hello待ちを別タスク化。キャンセル後も通信処理が完了するまで所有権を維持 |
+| 5 | 接続、会話セッション、自動発話ポリシー、TTS受信・診断の責務を分離 |
+
+音声キュー容量・Opusフレーム長・再生世代管理は維持します。
+字幕・文の区切り・発話開始/終了の通知順序は維持する設計です。
+接続タスクはPSRAMスタックを優先し、確保できなければ従来の同期処理へ
+戻ります。hello待ちの上限は15秒のままです。TCP接続自体の即時中断や
+ソケットの物理切断の非同期化は保証しません。MQTT・他機種の接続方式は従来どおりです。
+
+### 発話ライフサイクルと夢の感想
+
+- `connection_attempt.h`：接続受付・キャンセル・完了通知。
+- `conversation_session.h`：会話状態・終了結果・会話後のひと言許可。
+- `announcement_manager.h`：自動発話の種類と終了結果の判定。
+- `tts_playback_controller.h`：TTS受信保留・再生開始・診断。
+- `sleep_talk_transcript.h`：発話ごとの正確な完了通知に紐づく寝言本文の回収。
+
+寝言の実際の字幕テキストは、正常再生完了した要求に限りPSRAMから
+引き渡します。夢の感想は既存の `speak` メッセージで
+`kind=dream_remark`、本文は「夢：…\n寝言：…」とします。
+送信待ちの本文もPSRAMに保持し、512バイトの既存UTF-8送信制限を維持します。
+本文不足・容量超過・PSRAM確保失敗時は感想だけを見送り、
+内部RAMへのフォールバックや固定文言の代用は行いません。
+
+サーバー側は
+[`884e210`](https://github.com/keith-slim/stackchan-ai-server/commit/884e210004820ad7de831ddc9c4be4aa2ef100c9)
+以降の互換実装が必要です。発動条件・30%の抽選・起床後の依存管理、
+吹き出しの初回TTS文受信時表示と後続ページのPCM同期はStackChan側の責務です。
+詳細は[StackChan firmware README](https://github.com/keith-slim/StackChan/blob/budoux/firmware/README.md)
+を参照してください。
+
+### ホスト試験
+
+PythonとホストG++を用意し、このリポジトリのルートで実行します。
+
+```bash
+python -m unittest discover -s scripts/tests -p test_audio_efficiency.py
+python -m unittest discover -s scripts/tests -p test_connection_and_session.py
+```
+
+共通部品とモックを用いたライフサイクル・TTS境界の試験です。
+ESP-IDF全体ビルド、通信・音声・字幕同期の実機検証とは区別します。
+内部RAM、最大連続空き領域、キュー滞留・ドロップ、処理時間の改善量は
+実機で計測してください。
+
 ## はじめに
 
 👉 [人間：AIにカメラを装着 vs AI：その場で飼い主が3日間髪を洗っていないことを発見【bilibili】](https://www.bilibili.com/video/BV1bpjgzKEhd/)

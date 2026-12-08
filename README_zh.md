@@ -2,6 +2,43 @@
 
 （中文 | [English](README.md) | [日本語](README_ja.md)）
 
+## StackChan 专用分支（`tts-sync`）
+
+本分支是 [StackChan / budoux](https://github.com/keith-slim/StackChan/tree/budoux)
+的语音运行时，配合自建的
+[stackchan-ai-server / ja-localization](https://github.com/keith-slim/stackchan-ai-server/tree/ja-localization)
+使用。以下保留的上游项目介绍不代表本分支的所有专用功能。
+兼容的依赖提交由 StackChan 的 `firmware/repos.json` 固定。
+
+- 音频：复用 PCM、发送端 Opus 和重采样缓冲区，共享 AFE/Lite 输出分帧逻辑，
+  分离队列通知；保留队列容量、Opus 帧长和播放世代检查。
+- 主循环：每次最多发送 8 个数据包，软时间预算 10ms；仅合并同一世代相邻的
+  播放进度通知，保留字幕、语句边界及开始/结束通知的顺序。
+- 通信：StackChan 的 WebSocket 连接和 hello 等待由短生命周期任务处理，
+  优先使用 PSRAM 栈；取消后仍保留所有权直至任务完成。
+  hello 超时保持 15 秒，任务分配失败时回退到同步连接。
+  TCP 连接和物理关闭并非完全异步；MQTT 及其他板卡的连接方式保持不变。
+- 结构：分离连接、会话、自主发言策略及 TTS 接收/诊断职责，
+  继续使用现有的发言回执、传输世代及播放完成检查。
+- 梦境感想：仅在梦话成功播放后，按准确回执移交实际字幕文本；
+  待发送的梦境和梦话上下文保存在 PSRAM，不回退至内部 RAM。
+  使用现有 `speak` 消息和 `kind=dream_remark`，UTF-8 上限为 512 字节。
+  服务器需要包含
+  [`884e210`](https://github.com/keith-slim/stackchan-ai-server/commit/884e210004820ad7de831ddc9c4be4aa2ef100c9)
+  或兼容的后续实现。午睡抽选、唤醒依赖和气泡显示由 StackChan 实现。
+
+主机回归测试（Python 和 G++）：
+
+```bash
+python -m unittest discover -s scripts/tests -p test_audio_efficiency.py
+python -m unittest discover -s scripts/tests -p test_connection_and_session.py
+```
+
+这些测试覆盖共享组件及模拟的生命周期/TTS 边界，不能替代 ESP-IDF
+完整编译或设备验证。内存、最大连续空闲块、队列和音频延时需在设备上测量。
+部署及应用层说明见
+[StackChan firmware README](https://github.com/keith-slim/StackChan/blob/budoux/firmware/README.md)。
+
 ## 介绍
 
 👉 [人类：给 AI 装摄像头 vs AI：当场发现主人三天没洗头【bilibili】](https://www.bilibili.com/video/BV1bpjgzKEhd/)

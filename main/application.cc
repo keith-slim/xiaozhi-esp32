@@ -2150,9 +2150,10 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
     ESP_LOGI(TAG, "[SPEECH] kind=%s phase=queued managed_id=%lu transport=ws12800 event=%lu", kind,
              static_cast<unsigned long>(activity.generation), static_cast<unsigned long>(id));
 
+    std::string message;
+    if (!dream_text) message = text;
     if (!Schedule([this, id, requested, kind = std::string(kind),
-                   message = dream_text ? std::string{} : std::string(text),
-                   dream_text = std::move(dream_text)]() mutable {
+                   message = std::move(message), dream_text = std::move(dream_text)]() mutable {
         if (!speech_event_.Matches(id)) return;
         if (low_battery_mode_.load() != (requested == AnnouncementKind::LowBattery)) {
             FinishAnnouncement("canceled_mode_changed", id);

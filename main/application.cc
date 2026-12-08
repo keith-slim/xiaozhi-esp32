@@ -38,6 +38,7 @@ extern "C" uint32_t stackchan_audio_event_begin(uint16_t, uint32_t, uint32_t) __
 extern "C" bool stackchan_audio_event_acquire(uint16_t, uint32_t, uint32_t) __attribute__((weak));
 extern "C" bool stackchan_audio_event_holds(uint16_t, uint32_t, uint32_t) __attribute__((weak));
 extern "C" void stackchan_audio_event_finish(uint16_t, uint32_t, bool, uint8_t) __attribute__((weak));
+extern "C" void stackchan_record_speech_text(uint32_t, const char*, const char*) __attribute__((weak));
 
 namespace {
 // StackChan uses the wake word to enter a conversation, not to interrupt
@@ -62,6 +63,10 @@ bool AcquireActivity(AudioActivityToken token, uint32_t mask) {
 void FinishActivity(AudioActivityToken token, AudioActivityResult result) {
     if (token && stackchan_audio_event_finish)
         stackchan_audio_event_finish(token.type, token.generation, token.external, static_cast<uint8_t>(result));
+}
+void RecordSpeechText(AudioActivityToken token, const char* kind, const char* text) {
+    if (token && stackchan_record_speech_text && text && *text)
+        stackchan_record_speech_text(token.generation, kind, text);
 }
 } // namespace
 
@@ -1104,26 +1109,28 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                         glyphs.clear();
                     }
-                    if (std::strcmp(AnnouncementLogTag("monologue"), "weather_change") == 0) {
-                        const auto event = speech_event_.Current();
-                        const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
-                        const auto managed = generation && event.transport_generation == generation ? event.activity.generation : 0;
-                        ESP_LOGI(TAG, "[SPEECH] kind=weather_change phase=subtitle managed_id=%lu text=%s",
-                                 static_cast<unsigned long>(managed), text->valuestring);
-                    } else
-                        ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    ESP_LOGI(TAG, "<< %s", text->valuestring);
                     const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
                     const auto caption_event = speech_event_.Current();
                     if (caption_event.kind == AnnouncementKind::SleepTalk && generation &&
                         caption_event.transport_generation == generation)
                         sleep_transcript_.Append(caption_event.id, text->valuestring);
-                    Schedule([this, display, generation, message = std::string(text->valuestring),
-                              glyphs = std::move(glyphs), bpp]() {
+                    Schedule([this, display, generation, speech_id = caption_event.id,
+                              message = std::string(text->valuestring), glyphs = std::move(glyphs), bpp]() {
                         // A canceled/replaced transport cannot leave a queued
                         // subtitle in the next utterance. Same-generation FIFO
                         // and playback review remain unchanged.
                         if (!protocol_ || protocol_->connection_generation() != generation ||
                             connection_attempt_.Canceling()) return;
+                        const auto current = speech_event_.Current();
+                        // Record the original provider text once, before display
+                        // splitting/review, using the exact active audio lease.
+                        if (current.id == speech_id) {
+                            if (speech_id && current.transport_generation == generation)
+                                RecordSpeechText(current.activity, announcement::AnnouncementTag(current.kind), message.c_str());
+                            else if (!speech_id)
+                                RecordSpeechText(conversation_.activity, "conversation", message.c_str());
+                        }
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -1645,8 +1652,8 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
     wake_word_after_announcement_ = wake_word;
     wake_word_handoff_pending_ = true;
     tts_stop_pending_ = true;
-    ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued managed_id=%lu transport=local text=%s",
-             static_cast<unsigned long>(speech_event_.Current().activity.generation), ready.text.c_str());
+    ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=queued managed_id=%lu transport=local",
+             static_cast<unsigned long>(speech_event_.Current().activity.generation));
     if (!SetDeviceState(kDeviceStateSpeaking)) {
         audio_service_.ResetDecoder();
         ReleaseSpeechEvent(speech_event_.Current(), "canceled_state_changed");
@@ -1655,6 +1662,7 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
         tts_stop_pending_ = false;
         return false;
     }
+    RecordSpeechText(speech_event_.Current().activity, "wake_reply", ready.text.c_str());
     Board::GetInstance().GetDisplay()->SetChatMessage("assistant", ready.text.c_str());
     return true;
 }
@@ -1999,6 +2007,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         [this](uint32_t id, const std::string& text) {
             Schedule([this, id, text]() {
                 if (GetDeviceState() == kDeviceStateNotifying && notification_playback_id_ == id) {
+                    RecordSpeechText(notification_activity_, "notification", text.c_str());
                     Board::GetInstance().GetDisplay()->SetChatMessage("assistant", text.c_str());
                 }
             });

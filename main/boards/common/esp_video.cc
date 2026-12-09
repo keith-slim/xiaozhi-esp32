@@ -16,6 +16,9 @@
 #include "esp_video_device.h"
 #include "esp_video_init.h"
 #include "linux/videodev2.h"
+#if __has_include("esp_video_ioctl.h")
+#include "esp_video_ioctl.h"
+#endif
 
 #include "board.h"
 #include "display.h"
@@ -300,63 +303,10 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
     SetVFlip(kConfiguredVFlip);
 #endif
 
-#ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
-    frame_.width = setformat.fmt.pix.height;
-    frame_.height = setformat.fmt.pix.width;
-#else
-    frame_.width = setformat.fmt.pix.width;
-    frame_.height = setformat.fmt.pix.height;
-#endif
-
-    // 申请缓冲并mmap
-    struct v4l2_requestbuffers req = {};
-    req.count = strcmp(video_device_name, ESP_VIDEO_MIPI_CSI_DEVICE_NAME) == 0 ? 2 : 1;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
-    if (ioctl(video_fd_, VIDIOC_REQBUFS, &req) != 0) {
-        ESP_LOGE(TAG, "VIDIOC_REQBUFS failed");
-        close(video_fd_);
-        video_fd_ = -1;
-        sensor_format_ = 0;
-        return;
-    }
-    mmap_buffers_.resize(req.count);
-    for (uint32_t i = 0; i < req.count; i++) {
-        struct v4l2_buffer buf = {};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (ioctl(video_fd_, VIDIOC_QUERYBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "VIDIOC_QUERYBUF failed");
-            close(video_fd_);
-            video_fd_ = -1;
-            sensor_format_ = 0;
-            return;
-        }
-        void* start =
-            mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, video_fd_, buf.m.offset);
-        if (start == MAP_FAILED) {
-            ESP_LOGE(TAG, "mmap failed");
-            close(video_fd_);
-            video_fd_ = -1;
-            sensor_format_ = 0;
-            return;
-        }
-        mmap_buffers_[i].start = start;
-        mmap_buffers_[i].length = buf.length;
-
-        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "VIDIOC_QBUF failed");
-            close(video_fd_);
-            video_fd_ = -1;
-            sensor_format_ = 0;
-            return;
-        }
-    }
-
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
-        ESP_LOGE(TAG, "VIDIOC_STREAMON failed");
+    UpdateFrameDimensions(setformat.fmt.pix.width, setformat.fmt.pix.height);
+    const uint32_t count = strcmp(video_device_name, ESP_VIDEO_MIPI_CSI_DEVICE_NAME) == 0 ? 2 : 1;
+    if (!AllocateAndStartCapture(count)) {
+        ReleaseCaptureBuffers();
         close(video_fd_);
         video_fd_ = -1;
         sensor_format_ = 0;
@@ -395,6 +345,148 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
     ESP_LOGI(TAG, "Camera init success");
     streaming_on_ = true;
 #endif  // CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE
+}
+
+void EspVideo::UpdateFrameDimensions(uint32_t width, uint32_t height) {
+#ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
+    sensor_width_ = width;
+    sensor_height_ = height;
+    frame_.width = height;
+    frame_.height = width;
+#else
+    frame_.width = width;
+    frame_.height = height;
+#endif
+}
+
+bool EspVideo::AllocateAndStartCapture(uint32_t count) {
+    struct v4l2_requestbuffers req = {};
+    req.count = count;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(video_fd_, VIDIOC_REQBUFS, &req) != 0 || !req.count) {
+        ESP_LOGE(TAG, "VIDIOC_REQBUFS failed");
+        return false;
+    }
+    mmap_buffers_.resize(req.count);
+    for (uint32_t i = 0; i < req.count; i++) {
+        struct v4l2_buffer buf = {};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (ioctl(video_fd_, VIDIOC_QUERYBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "VIDIOC_QUERYBUF failed");
+            return false;
+        }
+        void* start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, video_fd_, buf.m.offset);
+        if (start == MAP_FAILED || !start) {
+            ESP_LOGE(TAG, "mmap failed");
+            return false;
+        }
+        mmap_buffers_[i] = {start, buf.length};
+        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "VIDIOC_QBUF failed");
+            return false;
+        }
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGE(TAG, "VIDIOC_STREAMON failed");
+        return false;
+    }
+    return true;
+}
+
+// Only called on a stopped stream (or a failed buffer initialization).
+bool EspVideo::ReleaseCaptureBuffers() {
+    for (auto& b : mmap_buffers_) {
+        if (b.start && b.length) munmap(b.start, b.length);
+    }
+    mmap_buffers_.clear();
+    struct v4l2_requestbuffers req = {};
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    return ioctl(video_fd_, VIDIOC_REQBUFS, &req) == 0;
+}
+
+int EspVideo::ReconfigureCapture(int width, int height, const std::function<int()>& select,
+                                 const std::function<int()>& restore_controls) {
+#if defined(VIDIOC_G_SENSOR_FMT) && defined(VIDIOC_S_SENSOR_FMT)
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (video_fd_ < 0 || !streaming_on_ || mmap_buffers_.empty()) return -ENODEV;
+    if (width <= 0 || height <= 0 || !select || !restore_controls) return -EINVAL;
+    if (encoder_thread_.joinable()) encoder_thread_.join();
+
+    esp_cam_sensor_format_t original_sensor{};
+    struct v4l2_format original = {};
+    original.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(video_fd_, VIDIOC_G_SENSOR_FMT, &original_sensor) != 0 ||
+        ioctl(video_fd_, VIDIOC_G_FMT, &original) != 0) return -EIO;
+    if (original.fmt.pix.width == static_cast<uint32_t>(width) &&
+        original.fmt.pix.height == static_cast<uint32_t>(height)) return 0;
+
+    const auto count = static_cast<uint32_t>(mmap_buffers_.size());
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    // From here on failure must never expose mismatched frame metadata.
+    const auto disable = [&]() {
+        streaming_on_ = false;
+        ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
+        ReleaseCaptureBuffers();
+        close(video_fd_);
+        video_fd_ = -1;
+        sensor_format_ = 0;
+        heap_caps_free(frame_.data);
+        frame_ = {};
+        ESP_LOGE(TAG, "Camera reconfiguration rollback failed; capture disabled");
+        return -ENOTRECOVERABLE;
+    };
+    if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0) return disable();
+    streaming_on_ = false;
+    heap_caps_free(frame_.data);
+    frame_ = {};
+    if (!ReleaseCaptureBuffers()) return disable();
+
+    const auto start = [&](struct v4l2_format desired) -> int {
+        const auto expected_width = desired.fmt.pix.width;
+        const auto expected_height = desired.fmt.pix.height;
+        const auto expected_pixel = desired.fmt.pix.pixelformat;
+        if (ioctl(video_fd_, VIDIOC_S_FMT, &desired) != 0) return -EIO;
+        struct v4l2_format actual = {};
+        actual.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(video_fd_, VIDIOC_G_FMT, &actual) != 0 ||
+            actual.fmt.pix.width != expected_width || actual.fmt.pix.height != expected_height ||
+            actual.fmt.pix.pixelformat != expected_pixel) return -EIO;
+        const int rc = restore_controls();
+        if (rc) return rc;
+        if (!AllocateAndStartCapture(count)) return -EIO;
+        sensor_format_ = actual.fmt.pix.pixelformat;
+        UpdateFrameDimensions(actual.fmt.pix.width, actual.fmt.pix.height);
+        streaming_on_ = true;
+        return 0;
+    };
+    int rc = select();
+    if (!rc) {
+        struct v4l2_format desired = original;
+        desired.fmt.pix.width = width;
+        desired.fmt.pix.height = height;
+        desired.fmt.pix.bytesperline = 0;
+        desired.fmt.pix.sizeimage = 0;
+        rc = start(desired);
+    }
+    if (!rc) return 0;
+
+    // Failed mode programming may have written some sensor registers. Restore
+    // the entire native format and capture configuration, not just dimensions.
+    // AllocateAndStartCapture returns false only before a successful STREAMON.
+    if (!ReleaseCaptureBuffers() ||
+        ioctl(video_fd_, VIDIOC_S_SENSOR_FMT, &original_sensor) != 0 ||
+        start(original) != 0) return disable();
+    ESP_LOGW(TAG, "Camera mode change failed (%d); original stream restored", rc);
+    return rc;
+#else
+    (void)width; (void)height; (void)select; (void)restore_controls;
+    return -ENOTSUP;
+#endif
 }
 
 EspVideo::~EspVideo() {

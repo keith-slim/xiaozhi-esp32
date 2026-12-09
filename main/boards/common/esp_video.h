@@ -3,6 +3,7 @@
 
 #include <lvgl.h>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -31,6 +32,10 @@ protected:
     std::recursive_mutex capture_mutex_;
     bool CaptureFrame(bool preview, int discard_frames);
     int VideoFd() const { return video_fd_; }
+    // Board owns the storage/camera lease; callbacks run with capture_mutex_.
+    // Returns -ENOTRECOVERABLE if the old stream cannot be restored.
+    int ReconfigureCapture(int width, int height, const std::function<int()>& select,
+                           const std::function<int()>& restore_controls);
 
 private:
     v4l2_pix_fmt_t sensor_format_ = 0;
@@ -45,6 +50,9 @@ private:
         size_t length = 0;
     };
     std::vector<MmapBuffer> mmap_buffers_;
+    bool AllocateAndStartCapture(uint32_t count);
+    bool ReleaseCaptureBuffers();
+    void UpdateFrameDimensions(uint32_t width, uint32_t height);
     std::string explain_url_;
     std::string explain_token_;
     std::thread encoder_thread_;

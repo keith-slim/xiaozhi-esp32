@@ -610,7 +610,9 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
 
 bool EspVideo::Capture() { return CaptureFrame(true, 2); }
 
-bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame) {
+bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame,
+                            CaptureWindow* window) {
+    if (window) *window = {};
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
@@ -641,6 +643,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
             return false;
         }
         if (i == discard_frames) {
+            if (window) window->dequeued_us = esp_timer_get_time();
             // Save a frame copy in PSRAM. The streaming owner can lend
             // the exact-sized JPEG-aligned allocation from its previous frame.
             // Non-streaming boards retain their existing allocation path.
@@ -961,8 +964,13 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
         }
 
+        const int64_t queue_us = window ? esp_timer_get_time() : -1;
         if (!ReturnCaptureBuffer(buf)) {
+            if (window) *window = {};
             if (recovery_enabled_) return false;
+        } else if (window) {
+            if (i < discard_frames) window->queued_us = queue_us;
+            else window->requeued_us = queue_us;
         }
     }
     if (recovery_enabled_) {

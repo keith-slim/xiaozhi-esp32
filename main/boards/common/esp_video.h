@@ -33,7 +33,14 @@ protected:
     std::recursive_mutex capture_mutex_;
     // Reuse is opt-in for board-owned streaming buffers. The caller must
     // own frame_.data exclusively; ordinary preview/Explain is unchanged.
-    bool CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame = false);
+    // DVP exposes dequeue/requeue boundaries, not an exposure timestamp.
+    // With one buffer, the last discarded buffer's requeue is the lower
+    // bound for the next received frame. Never present it as exact exposure.
+    struct CaptureWindow {
+        int64_t queued_us = -1, dequeued_us = -1, requeued_us = -1;
+    };
+    bool CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame = false,
+                      CaptureWindow* window = nullptr);
     int VideoFd() const { return capture_disabled_ ? -1 : video_fd_; }
     bool CaptureRecoveryPending() const { return recovery_pending_.load(std::memory_order_acquire); }
     // Called by the board in idle state, holding its camera/storage lease.

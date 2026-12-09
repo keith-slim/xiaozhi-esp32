@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/param.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
@@ -112,11 +113,13 @@ static void log_available_video_devices() {
 #define CAM_PRINT_FOURCC(pixelformat) (void)0;
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 
-EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers) {
+EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers,
+                   unsigned frame_timeout_ms) {
     if (esp_video_init(&config) != ESP_OK) {
         ESP_LOGE(TAG, "esp_video_init failed");
         return;
     }
+    video_initialized_ = true;
 
 #ifdef CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
     esp_log_level_set(TAG, ESP_LOG_DEBUG);
@@ -154,6 +157,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
 
     if (video_device_name == nullptr) {
         ESP_LOGE(TAG, "no video device is enabled");
+        ShutdownCapture();
         return;
     }
 
@@ -164,14 +168,31 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
 #if CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
         log_available_video_devices();
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
+        ShutdownCapture();
         return;
+    }
+
+    if (frame_timeout_ms) {
+#if defined(VIDIOC_S_DQBUF_TIMEOUT)
+        struct timeval timeout = {};
+        timeout.tv_sec = frame_timeout_ms / 1000;
+        timeout.tv_usec = (frame_timeout_ms % 1000) * 1000;
+        if (ioctl(video_fd_, VIDIOC_S_DQBUF_TIMEOUT, &timeout) != 0) {
+            ESP_LOGE(TAG, "[CAMERA_FAULT] set frame timeout failed errno=%d", errno);
+            ShutdownCapture();
+            return;
+        }
+#else
+        ESP_LOGE(TAG, "[CAMERA_FAULT] finite frame timeout not supported");
+        ShutdownCapture();
+        return;
+#endif
     }
 
     struct v4l2_capability cap = {};
     if (ioctl(video_fd_, VIDIOC_QUERYCAP, &cap) != 0) {
         ESP_LOGE(TAG, "VIDIOC_QUERYCAP failed, errno=%d(%s)", errno, strerror(errno));
-        close(video_fd_);
-        video_fd_ = -1;
+        ShutdownCapture();
         return;
     }
 
@@ -182,8 +203,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
 
     if (before_buffers && !before_buffers(video_fd_)) {
         ESP_LOGE(TAG, "Board camera format initialization failed; refusing capture");
-        close(video_fd_);
-        video_fd_ = -1;
+        ShutdownCapture();
         return;
     }
 
@@ -191,8 +211,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
     format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(video_fd_, VIDIOC_G_FMT, &format) != 0) {
         ESP_LOGE(TAG, "VIDIOC_G_FMT failed, errno=%d(%s)", errno, strerror(errno));
-        close(video_fd_);
-        video_fd_ = -1;
+        ShutdownCapture();
         return;
     }
     ESP_LOGD(TAG, "VIDIOC_G_FMT: pixelformat=0x%08lx, width=%ld, height=%ld",
@@ -282,9 +301,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
 
     if (!setformat.fmt.pix.pixelformat) {
         ESP_LOGE(TAG, "no supported pixel format found");
-        close(video_fd_);
-        video_fd_ = -1;
-        sensor_format_ = 0;
+        ShutdownCapture();
         return;
     }
 
@@ -292,9 +309,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
 
     if (ioctl(video_fd_, VIDIOC_S_FMT, &setformat) != 0) {
         ESP_LOGE(TAG, "VIDIOC_S_FMT failed, errno=%d(%s)", errno, strerror(errno));
-        close(video_fd_);
-        video_fd_ = -1;
-        sensor_format_ = 0;
+        ShutdownCapture();
         return;
     }
 
@@ -306,10 +321,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
     UpdateFrameDimensions(setformat.fmt.pix.width, setformat.fmt.pix.height);
     const uint32_t count = strcmp(video_device_name, ESP_VIDEO_MIPI_CSI_DEVICE_NAME) == 0 ? 2 : 1;
     if (!AllocateAndStartCapture(count)) {
-        ReleaseCaptureBuffers();
-        close(video_fd_);
-        video_fd_ = -1;
-        sensor_format_ = 0;
+        ShutdownCapture();
         return;
     }
 
@@ -368,6 +380,7 @@ bool EspVideo::AllocateAndStartCapture(uint32_t count) {
         ESP_LOGE(TAG, "VIDIOC_REQBUFS failed");
         return false;
     }
+    buffers_requested_ = true;
     mmap_buffers_.resize(req.count);
     for (uint32_t i = 0; i < req.count; i++) {
         struct v4l2_buffer buf = {};
@@ -394,19 +407,61 @@ bool EspVideo::AllocateAndStartCapture(uint32_t count) {
         ESP_LOGE(TAG, "VIDIOC_STREAMON failed");
         return false;
     }
+    capture_started_ = true;
     return true;
 }
 
 // Only called on a stopped stream (or a failed buffer initialization).
 bool EspVideo::ReleaseCaptureBuffers() {
+    if (capture_started_) return false; // DMA may still own the buffers.
     for (auto& b : mmap_buffers_) {
         if (b.start && b.length) munmap(b.start, b.length);
     }
     mmap_buffers_.clear();
+    if (!buffers_requested_) return true;
     struct v4l2_requestbuffers req = {};
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
-    return ioctl(video_fd_, VIDIOC_REQBUFS, &req) == 0;
+    if (ioctl(video_fd_, VIDIOC_REQBUFS, &req) != 0) return false;
+    buffers_requested_ = false;
+    return true;
+}
+
+void EspVideo::ShutdownCapture() {
+    // Caller owns capture_mutex_ or is constructing the object.
+    streaming_on_ = false;
+    capture_disabled_ = true;
+    heap_caps_free(frame_.data);
+    frame_ = {};
+    sensor_format_ = 0;
+    bool closed = true;
+    if (video_fd_ >= 0) {
+        if (capture_started_) {
+            int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0) {
+                // Do not free DMA buffers or destroy a live controller.
+                // Quarantine this camera; callers must still release leases.
+                ESP_LOGE(TAG, "[CAMERA_FAULT] streamoff failed; resources quarantined errno=%d", errno);
+                return;
+            }
+            capture_started_ = false;
+        }
+        if (!ReleaseCaptureBuffers()) {
+            ESP_LOGW(TAG, "[CAMERA_FAULT] buffer release errno=%d", errno);
+        }
+        closed = close(video_fd_) == 0;
+        if (!closed) ESP_LOGE(TAG, "[CAMERA_FAULT] close failed errno=%d", errno);
+        video_fd_ = -1;
+    }
+    buffers_requested_ = false;
+    mmap_buffers_.clear();
+    if (video_initialized_) {
+        video_initialized_ = false;
+        if (closed) {
+            const auto rc = esp_video_deinit();
+            if (rc != ESP_OK) ESP_LOGE(TAG, "[CAMERA_FAULT] deinit failed rc=%d", static_cast<int>(rc));
+        }
+    }
 }
 
 int EspVideo::ReconfigureCapture(int width, int height, const std::function<int()>& select,
@@ -429,18 +484,12 @@ int EspVideo::ReconfigureCapture(int width, int height, const std::function<int(
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     // From here on failure must never expose mismatched frame metadata.
     const auto disable = [&]() {
-        streaming_on_ = false;
-        ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
-        ReleaseCaptureBuffers();
-        close(video_fd_);
-        video_fd_ = -1;
-        sensor_format_ = 0;
-        heap_caps_free(frame_.data);
-        frame_ = {};
+        ShutdownCapture();
         ESP_LOGE(TAG, "Camera reconfiguration rollback failed; capture disabled");
         return -ENOTRECOVERABLE;
     };
     if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0) return disable();
+    capture_started_ = false;
     streaming_on_ = false;
     heap_caps_free(frame_.data);
     frame_ = {};
@@ -493,23 +542,7 @@ EspVideo::~EspVideo() {
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (encoder_thread_.joinable())
         encoder_thread_.join();
-    heap_caps_free(frame_.data);
-    frame_.data = nullptr;
-    if (streaming_on_ && video_fd_ >= 0) {
-        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
-    }
-    for (auto& b : mmap_buffers_) {
-        if (b.start && b.length) {
-            munmap(b.start, b.length);
-        }
-    }
-    if (video_fd_ >= 0) {
-        close(video_fd_);
-        video_fd_ = -1;
-    }
-    sensor_format_ = 0;
-    esp_video_deinit();
+    ShutdownCapture();
 }
 
 void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
@@ -536,7 +569,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
         if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "VIDIOC_DQBUF failed");
+            ESP_LOGE(TAG, "[CAMERA_FAULT] DQBUF failed errno=%d", errno);
             return false;
         }
         if (i == discard_frames) {
@@ -1006,7 +1039,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
 }
 
 bool EspVideo::SetHMirror(bool enabled) {
-    if (video_fd_ < 0)
+    if (VideoFd() < 0)
         return false;
     struct v4l2_ext_controls ctrls = {};
     struct v4l2_ext_control ctrl = {};
@@ -1023,7 +1056,7 @@ bool EspVideo::SetHMirror(bool enabled) {
 }
 
 bool EspVideo::SetVFlip(bool enabled) {
-    if (video_fd_ < 0)
+    if (VideoFd() < 0)
         return false;
     struct v4l2_ext_controls ctrls = {};
     struct v4l2_ext_control ctrl = {};

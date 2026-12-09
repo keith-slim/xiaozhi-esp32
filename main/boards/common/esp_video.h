@@ -31,7 +31,7 @@ protected:
     } frame_;
     std::recursive_mutex capture_mutex_;
     bool CaptureFrame(bool preview, int discard_frames);
-    int VideoFd() const { return video_fd_; }
+    int VideoFd() const { return capture_disabled_ ? -1 : video_fd_; }
     // Board owns the storage/camera lease; callbacks run with capture_mutex_.
     // Returns -ENOTRECOVERABLE if the old stream cannot be restored.
     int ReconfigureCapture(int width, int height, const std::function<int()>& select,
@@ -45,6 +45,10 @@ private:
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     int video_fd_ = -1;
     bool streaming_on_ = false;
+    bool video_initialized_ = false;
+    bool buffers_requested_ = false;
+    bool capture_started_ = false;
+    bool capture_disabled_ = false;
     struct MmapBuffer {
         void* start = nullptr;
         size_t length = 0;
@@ -52,6 +56,7 @@ private:
     std::vector<MmapBuffer> mmap_buffers_;
     bool AllocateAndStartCapture(uint32_t count);
     bool ReleaseCaptureBuffers();
+    void ShutdownCapture();
     void UpdateFrameDimensions(uint32_t width, uint32_t height);
     std::string explain_url_;
     std::string explain_token_;
@@ -60,7 +65,9 @@ private:
 public:
     // Optional board hook after opening the device, before format/buffer setup.
     using BeforeBuffers = bool (*)(int fd);
-    EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers = nullptr);
+    // A zero timeout preserves the vendor default for existing boards.
+    EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers = nullptr,
+             unsigned frame_timeout_ms = 0);
     ~EspVideo() override;
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);

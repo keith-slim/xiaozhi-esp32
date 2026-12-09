@@ -31,7 +31,9 @@ protected:
         v4l2_pix_fmt_t format = 0;
     } frame_;
     std::recursive_mutex capture_mutex_;
-    bool CaptureFrame(bool preview, int discard_frames);
+    // Reuse is opt-in for board-owned streaming buffers. The caller must
+    // own frame_.data exclusively; ordinary preview/Explain is unchanged.
+    bool CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame = false);
     int VideoFd() const { return capture_disabled_ ? -1 : video_fd_; }
     bool CaptureRecoveryPending() const { return recovery_pending_.load(std::memory_order_acquire); }
     // Called by the board in idle state, holding its camera/storage lease.

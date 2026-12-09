@@ -610,7 +610,7 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
 
 bool EspVideo::Capture() { return CaptureFrame(true, 2); }
 
-bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
+bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame) {
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
@@ -641,15 +641,24 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
             return false;
         }
         if (i == discard_frames) {
-            // 保存帧副本到PSRAM
-            if (frame_.data) {
+            // Save a frame copy in PSRAM. The streaming owner can lend
+            // the exact-sized JPEG-aligned allocation from its previous frame.
+            // Non-streaming boards retain their existing allocation path.
+            const bool reusable = reuse_aligned_frame && frame_.data &&
+                frame_.len == buf.bytesused &&
+                reinterpret_cast<uintptr_t>(frame_.data) % 16 == 0;
+            if (!reusable) {
                 heap_caps_free(frame_.data);
                 frame_.data = nullptr;
-                frame_.format = 0;
             }
+            frame_.format = 0;
             frame_.len = buf.bytesused;
-            frame_.data =
-                (uint8_t*)heap_caps_malloc(frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!frame_.data) {
+                constexpr uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+                frame_.data = static_cast<uint8_t*>(reuse_aligned_frame
+                    ? heap_caps_aligned_alloc(16, frame_.len, caps)
+                    : heap_caps_malloc(frame_.len, caps));
+            }
             if (!frame_.data) {
                 ESP_LOGE(TAG, "alloc frame copy failed: need allocate %lu bytes", buf.bytesused);
                 (void)ReturnCaptureBuffer(buf);

@@ -38,6 +38,7 @@ protected:
     // bound for the next received frame. Never present it as exact exposure.
     struct CaptureWindow {
         int64_t queued_us = -1, dequeued_us = -1, requeued_us = -1;
+        unsigned long wait_us = 0, buffer_us = 0;
     };
     bool CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame = false,
                       CaptureWindow* window = nullptr);

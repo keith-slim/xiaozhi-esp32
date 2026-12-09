@@ -629,6 +629,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
+        const int64_t wait_started = window ? esp_timer_get_time() : 0;
         if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
             ESP_LOGE(TAG, "[CAMERA_FAULT] DQBUF failed errno=%d", errno);
             NoteCaptureFailure(false);
@@ -642,6 +643,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
             NoteCaptureFailure(false);
             return false;
         }
+        if (window) window->wait_us += static_cast<unsigned long>(esp_timer_get_time()-wait_started);
         if (i == discard_frames) {
             if (window) window->dequeued_us = esp_timer_get_time();
             // Save a frame copy in PSRAM. The streaming owner can lend
@@ -668,17 +670,21 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
                 return false;
             }
 
+            // Routine streaming frames do not need a warning/hexdump.
+            // Preserve the existing diagnostic for ordinary capture callers.
+            if (!reuse_aligned_frame) {
 #ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
-            ESP_LOGW(TAG,
-                     "mmap_buffers_[buf.index].length = %d, sensor_width = %d, sensor_height = %d",
-                     mmap_buffers_[buf.index].length, sensor_width_, sensor_height_);
+                ESP_LOGW(TAG,
+                         "mmap_buffers_[buf.index].length = %d, sensor_width = %d, sensor_height = %d",
+                         mmap_buffers_[buf.index].length, sensor_width_, sensor_height_);
 #else
-            ESP_LOGW(TAG,
-                     "mmap_buffers_[buf.index].length = %d, frame.width = %d, frame.height = %d",
-                     mmap_buffers_[buf.index].length, frame_.width, frame_.height);
-#endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
-            ESP_LOG_BUFFER_HEXDUMP(TAG, mmap_buffers_[buf.index].start,
-                                   MIN(mmap_buffers_[buf.index].length, 256), ESP_LOG_DEBUG);
+                ESP_LOGW(TAG,
+                         "mmap_buffers_[buf.index].length = %d, frame.width = %d, frame.height = %d",
+                         mmap_buffers_[buf.index].length, frame_.width, frame_.height);
+#endif
+                ESP_LOG_BUFFER_HEXDUMP(TAG, mmap_buffers_[buf.index].start,
+                                       MIN(mmap_buffers_[buf.index].length, 256), ESP_LOG_DEBUG);
+            }
 
             switch (sensor_format_) {
                 case V4L2_PIX_FMT_RGB565:
@@ -965,6 +971,8 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
         }
 
         const int64_t queue_us = window ? esp_timer_get_time() : -1;
+        if (window && i == discard_frames && window->dequeued_us >= 0)
+            window->buffer_us = static_cast<unsigned long>(queue_us-window->dequeued_us);
         if (!ReturnCaptureBuffer(buf)) {
             if (window) *window = {};
             if (recovery_enabled_) return false;

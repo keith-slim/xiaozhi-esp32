@@ -114,7 +114,7 @@ static void log_available_video_devices() {
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 
 EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers,
-                   unsigned frame_timeout_ms) {
+                   unsigned frame_timeout_ms, bool dvp_double_buffer) {
     if (esp_video_init(&config) != ESP_OK) {
         ESP_LOGE(TAG, "esp_video_init failed");
         return;
@@ -162,6 +162,12 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
         return;
     }
 
+#if CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE
+    dvp_double_buffer_ = dvp_double_buffer &&
+        strcmp(video_device_name, ESP_VIDEO_DVP_DEVICE_NAME) == 0;
+#else
+    (void)dvp_double_buffer;
+#endif
     video_fd_ = open(video_device_name, O_RDWR);
 
     if (video_fd_ < 0) {
@@ -321,7 +327,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
 
     UpdateFrameDimensions(setformat.fmt.pix.width, setformat.fmt.pix.height);
     const uint32_t count = strcmp(video_device_name, ESP_VIDEO_MIPI_CSI_DEVICE_NAME) == 0 ? 2 : 1;
-    if (!AllocateAndStartCapture(count)) {
+    if (!StartCaptureForDimensions(count, setformat.fmt.pix.width, setformat.fmt.pix.height)) {
         ShutdownCapture();
         return;
     }
@@ -409,6 +415,24 @@ bool EspVideo::AllocateAndStartCapture(uint32_t count) {
         return false;
     }
     capture_started_ = true;
+    return true;
+}
+
+bool EspVideo::StartCaptureForDimensions(uint32_t count, uint32_t width, uint32_t height) {
+    const auto preferred = dvp_double_buffer_ ? (width == 320 && height == 240 ? 2u : 1u) : count;
+    if (AllocateAndStartCapture(preferred)) {
+        if (dvp_double_buffer_)
+            ESP_LOGI(TAG, "[CAMERA_BUFFERS] requested=%u actual=%u width=%u height=%u",
+                     static_cast<unsigned>(preferred), static_cast<unsigned>(mmap_buffers_.size()),
+                     static_cast<unsigned>(width), static_cast<unsigned>(height));
+        return true;
+    }
+    // A failed STREAMON/allocation must be fully released before retrying.
+    // Do not change the vendor path for boards which did not opt in.
+    if (!dvp_double_buffer_ || preferred != 2 || !ReleaseCaptureBuffers()) return false;
+    if (!AllocateAndStartCapture(1)) return false;
+    ESP_LOGW(TAG, "[CAMERA_BUFFERS] requested=2 actual=%u fallback=single",
+             static_cast<unsigned>(mmap_buffers_.size()));
     return true;
 }
 
@@ -508,7 +532,7 @@ int EspVideo::RecoverCapture() {
     frame_.data = nullptr;
     frame_.len = 0;
     frame_.format = 0;
-    if (!ReleaseCaptureBuffers() || !AllocateAndStartCapture(count)) {
+    if (!ReleaseCaptureBuffers() || !StartCaptureForDimensions(count, frame_.width, frame_.height)) {
         ESP_LOGE(TAG,"[CAMERA_FAULT] recovery restart failed");
         ShutdownCapture();
         return -ENOTRECOVERABLE;
@@ -565,7 +589,7 @@ int EspVideo::ReconfigureCapture(int width, int height, const std::function<int(
             actual.fmt.pix.pixelformat != expected_pixel) return -EIO;
         const int rc = restore_controls();
         if (rc) return rc;
-        if (!AllocateAndStartCapture(count)) return -EIO;
+        if (!StartCaptureForDimensions(count, actual.fmt.pix.width, actual.fmt.pix.height)) return -EIO;
         sensor_format_ = actual.fmt.pix.pixelformat;
         UpdateFrameDimensions(actual.fmt.pix.width, actual.fmt.pix.height);
         streaming_on_ = true;

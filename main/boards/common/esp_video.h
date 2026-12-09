@@ -42,6 +42,7 @@ protected:
     };
     bool CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame = false,
                       CaptureWindow* window = nullptr);
+    size_t CaptureBufferCount() const { return mmap_buffers_.size(); }
     int VideoFd() const { return capture_disabled_ ? -1 : video_fd_; }
     bool CaptureRecoveryPending() const { return recovery_pending_.load(std::memory_order_acquire); }
     // Called by the board in idle state, holding its camera/storage lease.
@@ -64,6 +65,7 @@ private:
     bool buffers_requested_ = false;
     bool capture_started_ = false;
     bool capture_disabled_ = false;
+    bool dvp_double_buffer_ = false; // board opt-in, QVGA only
     bool recovery_enabled_ = false; // opt-in with finite frame timeout
     std::atomic<bool> recovery_pending_{false};
     unsigned consecutive_capture_errors_ = 0, recovery_attempts_ = 0;
@@ -73,6 +75,7 @@ private:
     };
     std::vector<MmapBuffer> mmap_buffers_;
     bool AllocateAndStartCapture(uint32_t count);
+    bool StartCaptureForDimensions(uint32_t count, uint32_t width, uint32_t height);
     bool ReleaseCaptureBuffers();
     void ShutdownCapture();
     void NoteCaptureFailure(bool buffer_return);
@@ -87,7 +90,7 @@ public:
     using BeforeBuffers = bool (*)(int fd);
     // A zero timeout preserves the vendor default for existing boards.
     EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_buffers = nullptr,
-             unsigned frame_timeout_ms = 0);
+             unsigned frame_timeout_ms = 0, bool dvp_double_buffer = false);
     ~EspVideo() override;
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);

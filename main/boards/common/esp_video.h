@@ -4,6 +4,7 @@
 #include <lvgl.h>
 #include <memory>
 #include <functional>
+#include <atomic>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -32,6 +33,10 @@ protected:
     std::recursive_mutex capture_mutex_;
     bool CaptureFrame(bool preview, int discard_frames);
     int VideoFd() const { return capture_disabled_ ? -1 : video_fd_; }
+    bool CaptureRecoveryPending() const { return recovery_pending_.load(std::memory_order_acquire); }
+    // Called by the board in idle state, holding its camera/storage lease.
+    // Restarts the existing capture stream, without programming sensor format.
+    int RecoverCapture();
     // Board owns the storage/camera lease; callbacks run with capture_mutex_.
     // Returns -ENOTRECOVERABLE if the old stream cannot be restored.
     int ReconfigureCapture(int width, int height, const std::function<int()>& select,
@@ -49,6 +54,9 @@ private:
     bool buffers_requested_ = false;
     bool capture_started_ = false;
     bool capture_disabled_ = false;
+    bool recovery_enabled_ = false; // opt-in with finite frame timeout
+    std::atomic<bool> recovery_pending_{false};
+    unsigned consecutive_capture_errors_ = 0, recovery_attempts_ = 0;
     struct MmapBuffer {
         void* start = nullptr;
         size_t length = 0;
@@ -57,6 +65,8 @@ private:
     bool AllocateAndStartCapture(uint32_t count);
     bool ReleaseCaptureBuffers();
     void ShutdownCapture();
+    void NoteCaptureFailure(bool buffer_return);
+    bool ReturnCaptureBuffer(struct v4l2_buffer& buf);
     void UpdateFrameDimensions(uint32_t width, uint32_t height);
     std::string explain_url_;
     std::string explain_token_;

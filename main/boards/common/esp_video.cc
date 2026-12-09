@@ -120,6 +120,7 @@ EspVideo::EspVideo(const esp_video_init_config_t& config, BeforeBuffers before_b
         return;
     }
     video_initialized_ = true;
+    recovery_enabled_ = frame_timeout_ms != 0;
 
 #ifdef CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
     esp_log_level_set(TAG, ESP_LOG_DEBUG);
@@ -431,6 +432,7 @@ void EspVideo::ShutdownCapture() {
     // Caller owns capture_mutex_ or is constructing the object.
     streaming_on_ = false;
     capture_disabled_ = true;
+    recovery_pending_.store(false,std::memory_order_release);
     heap_caps_free(frame_.data);
     frame_ = {};
     sensor_format_ = 0;
@@ -464,11 +466,67 @@ void EspVideo::ShutdownCapture() {
     }
 }
 
+void EspVideo::NoteCaptureFailure(bool buffer_return) {
+    if (!recovery_enabled_) return;
+    if (!buffer_return && ++consecutive_capture_errors_ < 2) return;
+    if (!recovery_pending_.exchange(true,std::memory_order_acq_rel))
+        ESP_LOGW(TAG,"[CAMERA_FAULT] recovery queued cause=%s attempts=%u",
+                 buffer_return ? "qbuf" : "dqbuf", recovery_attempts_);
+}
+
+bool EspVideo::ReturnCaptureBuffer(struct v4l2_buffer& buf) {
+    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) == 0) return true;
+    ESP_LOGE(TAG,"[CAMERA_FAULT] QBUF failed errno=%d",errno);
+    NoteCaptureFailure(true);
+    return false;
+}
+
+int EspVideo::RecoverCapture() {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (!CaptureRecoveryPending()) return 0;
+    if (video_fd_ < 0 || capture_disabled_ || !capture_started_ || mmap_buffers_.empty()) {
+        recovery_pending_.store(false,std::memory_order_release);
+        return -ENODEV;
+    }
+    if (encoder_thread_.joinable()) encoder_thread_.join();
+    if (recovery_attempts_ >= 2) {
+        ESP_LOGE(TAG,"[CAMERA_FAULT] recovery limit reached; disabling capture");
+        ShutdownCapture();
+        return -ENOTRECOVERABLE;
+    }
+    ++recovery_attempts_;
+    const auto count = static_cast<uint32_t>(mmap_buffers_.size());
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    streaming_on_ = false;
+    if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0) {
+        ESP_LOGE(TAG,"[CAMERA_FAULT] recovery streamoff failed errno=%d",errno);
+        ShutdownCapture();
+        return -ENOTRECOVERABLE;
+    }
+    capture_started_ = false;
+    heap_caps_free(frame_.data);
+    frame_.data = nullptr;
+    frame_.len = 0;
+    frame_.format = 0;
+    if (!ReleaseCaptureBuffers() || !AllocateAndStartCapture(count)) {
+        ESP_LOGE(TAG,"[CAMERA_FAULT] recovery restart failed");
+        ShutdownCapture();
+        return -ENOTRECOVERABLE;
+    }
+    // Retain negotiated dimensions and format, plus all sensor registers.
+    streaming_on_ = true;
+    consecutive_capture_errors_ = 0;
+    recovery_pending_.store(false,std::memory_order_release);
+    ESP_LOGI(TAG,"[CAMERA_FAULT] recovery stream restarted attempt=%u; awaiting frame",recovery_attempts_);
+    return 0;
+}
+
 int EspVideo::ReconfigureCapture(int width, int height, const std::function<int()>& select,
                                  const std::function<int()>& restore_controls) {
 #if defined(VIDIOC_G_SENSOR_FMT) && defined(VIDIOC_S_SENSOR_FMT)
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (video_fd_ < 0 || !streaming_on_ || mmap_buffers_.empty()) return -ENODEV;
+    if (CaptureRecoveryPending()) return -EAGAIN;
     if (width <= 0 || height <= 0 || !select || !restore_controls) return -EINVAL;
     if (encoder_thread_.joinable()) encoder_thread_.join();
 
@@ -564,12 +622,22 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
         return false;
     }
 
+    if (CaptureRecoveryPending()) return false;
     for (int i = 0; i <= discard_frames; i++) {
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
         if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
             ESP_LOGE(TAG, "[CAMERA_FAULT] DQBUF failed errno=%d", errno);
+            NoteCaptureFailure(false);
+            return false;
+        }
+        if (buf.index >= mmap_buffers_.size() || !mmap_buffers_[buf.index].start ||
+            buf.bytesused > mmap_buffers_[buf.index].length || !buf.bytesused) {
+            ESP_LOGE(TAG,"[CAMERA_FAULT] invalid frame index=%lu bytes=%lu",
+                     static_cast<unsigned long>(buf.index),static_cast<unsigned long>(buf.bytesused));
+            (void)ReturnCaptureBuffer(buf);
+            NoteCaptureFailure(false);
             return false;
         }
         if (i == discard_frames) {
@@ -584,9 +652,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 (uint8_t*)heap_caps_malloc(frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!frame_.data) {
                 ESP_LOGE(TAG, "alloc frame copy failed: need allocate %lu bytes", buf.bytesused);
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 return false;
             }
 
@@ -660,9 +726,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 }
                 default:
                     ESP_LOGE(TAG, "unsupported sensor format: 0x%08lx", sensor_format_);
-                    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                        ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                    }
+                    (void)ReturnCaptureBuffer(buf);
                     return false;
             }
 
@@ -672,9 +736,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 64, frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (rotate_dst == nullptr) {
                 ESP_LOGE(TAG, "Failed to allocate memory for rotate image");
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 return false;
             }
             uint8_t* rotate_src = (uint8_t*)frame_.data;
@@ -705,18 +767,14 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                     break;
                 default:
                     ESP_LOGE(TAG, "unsupported sensor format: 0x%08lx", sensor_format_);
-                    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                        ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                    }
+                    (void)ReturnCaptureBuffer(buf);
                     return false;
             }
             esp_imgfx_rotate_handle_t rotate_handle = nullptr;
             esp_imgfx_err_t imgfx_err = esp_imgfx_rotate_open(&rotate_cfg, &rotate_handle);
             if (imgfx_err != ESP_IMGFX_ERR_OK || rotate_handle == nullptr) {
                 ESP_LOGE(TAG, "esp_imgfx_rotate_create failed");
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 return false;
             }
 
@@ -735,9 +793,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 ESP_LOGE(TAG, "esp_imgfx_rotate_process failed");
                 heap_caps_free(rotate_dst);
                 rotate_dst = nullptr;
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 esp_imgfx_rotate_close(rotate_handle);
                 rotate_handle = nullptr;
                 return false;
@@ -772,9 +828,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                     if (rotate_src == nullptr) {
                         ESP_LOGE(TAG, "Failed to allocate memory for rotate image");
-                        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                            ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                        }
+                        (void)ReturnCaptureBuffer(buf);
                         return false;
                     }
                     esp_imgfx_color_convert_cfg_t convert_cfg = {
@@ -790,9 +844,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                         ESP_LOGE(TAG, "esp_imgfx_color_convert_open failed");
                         heap_caps_free(rotate_src);
                         rotate_src = nullptr;
-                        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                            ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                        }
+                        (void)ReturnCaptureBuffer(buf);
                         return false;
                     }
                     esp_imgfx_data_t convert_input_data = {
@@ -811,9 +863,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                         rotate_src = nullptr;
                         esp_imgfx_color_convert_close(convert_handle);
                         convert_handle = nullptr;
-                        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                            ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                        }
+                        (void)ReturnCaptureBuffer(buf);
                         return false;
                     }
                     esp_imgfx_color_convert_close(convert_handle);
@@ -827,9 +877,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 default:
                     ESP_LOGE(TAG, "unsupported sensor format for PPA rotation: 0x%08lx",
                              sensor_format_);
-                    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                        ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                    }
+                    (void)ReturnCaptureBuffer(buf);
                     return false;
             }
 
@@ -838,9 +886,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT | MALLOC_CAP_CACHE_ALIGNED);
             if (rotate_dst == nullptr) {
                 ESP_LOGE(TAG, "Failed to allocate memory for rotate image");
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 return false;
             }
 
@@ -854,9 +900,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 ESP_LOGE(TAG, "ppa_register_client failed: %d", (int)err);
                 heap_caps_free(rotate_dst);
                 rotate_dst = nullptr;
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 return false;
             }
 
@@ -893,9 +937,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
                 heap_caps_free(rotate_dst);
                 rotate_dst = nullptr;
                 (void)ppa_unregister_client(ppa_client);
-                if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-                    ESP_LOGE(TAG, "Cleanup: VIDIOC_QBUF failed");
-                }
+                (void)ReturnCaptureBuffer(buf);
                 return false;
             }
 
@@ -910,8 +952,15 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
         }
 
-        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "VIDIOC_QBUF failed");
+        if (!ReturnCaptureBuffer(buf)) {
+            if (recovery_enabled_) return false;
+        }
+    }
+    if (recovery_enabled_) {
+        consecutive_capture_errors_ = 0;
+        if (recovery_attempts_) {
+            ESP_LOGI(TAG,"[CAMERA_FAULT] recovery confirmed by frame attempt=%u",recovery_attempts_);
+            recovery_attempts_ = 0;
         }
     }
 

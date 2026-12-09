@@ -25,6 +25,7 @@
 #include "display.h"
 #include "esp_jpeg_common.h"
 #include "esp_video.h"
+#include <utility>
 #include "jpg/image_to_jpeg.h"
 #include "jpg/jpeg_to_image.h"
 #include "lvgl_display.h"
@@ -404,10 +405,12 @@ bool EspVideo::AllocateAndStartCapture(uint32_t count) {
             return false;
         }
         mmap_buffers_[i] = {start, buf.length};
+        const auto queued = esp_timer_get_time();
         if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
             ESP_LOGE(TAG, "VIDIOC_QBUF failed");
             return false;
         }
+        mmap_buffers_[i].queued_us = queued;
     }
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
@@ -438,7 +441,7 @@ bool EspVideo::StartCaptureForDimensions(uint32_t count, uint32_t width, uint32_
 
 // Only called on a stopped stream (or a failed buffer initialization).
 bool EspVideo::ReleaseCaptureBuffers() {
-    if (capture_started_) return false; // DMA may still own the buffers.
+    if (capture_started_ || borrowed_) return false; // DMA or a reader still owns a buffer.
     for (auto& b : mmap_buffers_) {
         if (b.start && b.length) munmap(b.start, b.length);
     }
@@ -499,7 +502,11 @@ void EspVideo::NoteCaptureFailure(bool buffer_return) {
 }
 
 bool EspVideo::ReturnCaptureBuffer(struct v4l2_buffer& buf) {
-    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) == 0) return true;
+    const auto queued = esp_timer_get_time();
+    if (ioctl(video_fd_, VIDIOC_QBUF, &buf) == 0) {
+        if (buf.index < mmap_buffers_.size()) mmap_buffers_[buf.index].queued_us = queued;
+        return true;
+    }
     ESP_LOGE(TAG,"[CAMERA_FAULT] QBUF failed errno=%d",errno);
     NoteCaptureFailure(true);
     return false;
@@ -508,6 +515,7 @@ bool EspVideo::ReturnCaptureBuffer(struct v4l2_buffer& buf) {
 int EspVideo::RecoverCapture() {
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (!CaptureRecoveryPending()) return 0;
+    if (borrowed_) return -EBUSY;
     if (video_fd_ < 0 || capture_disabled_ || !capture_started_ || mmap_buffers_.empty()) {
         recovery_pending_.store(false,std::memory_order_release);
         return -ENODEV;
@@ -551,6 +559,7 @@ int EspVideo::ReconfigureCapture(int width, int height, const std::function<int(
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (video_fd_ < 0 || !streaming_on_ || mmap_buffers_.empty()) return -ENODEV;
     if (CaptureRecoveryPending()) return -EAGAIN;
+    if (borrowed_) return -EBUSY;
     if (width <= 0 || height <= 0 || !select || !restore_controls) return -EINVAL;
     if (encoder_thread_.joinable()) encoder_thread_.join();
 
@@ -632,6 +641,114 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
     explain_token_ = token;
 }
 
+void EspVideo::ConfirmCapture() {
+    if (recovery_enabled_) {
+        consecutive_capture_errors_ = 0;
+        if (recovery_attempts_) {
+            ESP_LOGI(TAG,"[CAMERA_FAULT] recovery confirmed by frame attempt=%u",recovery_attempts_);
+            recovery_attempts_ = 0;
+        }
+    }
+}
+
+EspVideo::BorrowedFrame::~BorrowedFrame() { Reset(); }
+
+EspVideo::BorrowedFrame::BorrowedFrame(BorrowedFrame&& other) noexcept {
+    *this = std::move(other);
+}
+
+EspVideo::BorrowedFrame& EspVideo::BorrowedFrame::operator=(BorrowedFrame&& other) noexcept {
+    if (this == &other) return *this;
+    Reset();
+    owner_ = other.owner_; index_ = other.index_; format_ = other.format_;
+    pixels_ = other.pixels_; size_ = other.size_;
+    other.owner_ = nullptr; other.pixels_ = nullptr; other.size_ = 0;
+    return *this;
+}
+
+bool EspVideo::BorrowedFrame::Reset() {
+    auto* owner = owner_;
+    owner_ = nullptr; pixels_ = nullptr; size_ = 0;
+    return !owner || owner->ReturnBorrowedCapture(index_);
+}
+
+bool EspVideo::ReturnBorrowedCapture(uint32_t index) {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (!borrowed_ || index != borrowed_index_ || index >= mmap_buffers_.size()) return false;
+    struct v4l2_buffer buf = {};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = index;
+    const bool returned = ReturnCaptureBuffer(buf);
+    // Even a failed QBUF ends CPU ownership; recovery must rebuild the stream.
+    borrowed_ = false;
+    return returned;
+}
+
+bool EspVideo::CanBorrowCapture() const {
+#if defined(CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE) || defined(CONFIG_XIAOZHI_ENABLE_CAMERA_ENDIANNESS_SWAP)
+    return false;
+#else
+    if (!dvp_double_buffer_ || borrowed_ || !streaming_on_ || CaptureRecoveryPending() ||
+        frame_.width != 320 || frame_.height != 240 || mmap_buffers_.size() != 2 ||
+        (sensor_format_ != V4L2_PIX_FMT_YUYV && sensor_format_ != V4L2_PIX_FMT_UYVY &&
+         sensor_format_ != V4L2_PIX_FMT_YUV422P)) return false;
+    constexpr size_t bytes = 320u * 240u * 2u;
+    for (const auto& b : mmap_buffers_)
+        if (!b.start || b.length < bytes || reinterpret_cast<uintptr_t>(b.start) % 16 != 0) return false;
+    return true;
+#endif
+}
+
+bool EspVideo::BorrowCaptureFrame(int discard_frames, int64_t max_queue_age_us,
+                                 BorrowedFrame& out, CaptureWindow& window) {
+    window = {};
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (out.Pixels() || !CanBorrowCapture() || discard_frames < 0 ||
+        discard_frames > 3 || max_queue_age_us <= 0) return false;
+    if (encoder_thread_.joinable()) encoder_thread_.join();
+    // A two-buffer queue may contain two old images, even when the previous
+    // capture was recent. Check the actual QBUF bound, never assume FIFO age.
+    for (int i = 0; i <= discard_frames + 2; ++i) {
+        struct v4l2_buffer buf = {};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        const auto start = esp_timer_get_time();
+        if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "[CAMERA_FAULT] loan DQBUF failed errno=%d", errno);
+            NoteCaptureFailure(false);
+            return false;
+        }
+        const auto now = esp_timer_get_time();
+        window.wait_us += static_cast<unsigned long>(now - start);
+        if (buf.index >= mmap_buffers_.size() || !mmap_buffers_[buf.index].start ||
+            buf.bytesused != 320u * 240u * 2u || buf.bytesused > mmap_buffers_[buf.index].length) {
+            (void)ReturnCaptureBuffer(buf);
+            NoteCaptureFailure(false);
+            return false;
+        }
+        const auto& b = mmap_buffers_[buf.index];
+        const auto queued = b.queued_us;
+        if (i < discard_frames || queued < 0 || now < queued || now - queued > max_queue_age_us) {
+            if (!ReturnCaptureBuffer(buf)) return false;
+            ++window.extra_discarded;
+            continue;
+        }
+        window.queued_us = queued;
+        window.dequeued_us = now;
+        // requeued_us remains unknown until the loan is returned.
+        borrowed_ = true; borrowed_index_ = buf.index;
+        out.owner_ = this; out.index_ = buf.index;
+        out.pixels_ = static_cast<const uint8_t*>(b.start);
+        out.size_ = buf.bytesused;
+        out.format_ = sensor_format_ == V4L2_PIX_FMT_YUV422P ? V4L2_PIX_FMT_YUYV : sensor_format_;
+        window.buffer_us = static_cast<unsigned long>(esp_timer_get_time() - now);
+        ConfirmCapture();
+        return true;
+    }
+    return false;
+}
+
 bool EspVideo::Capture() { return CaptureFrame(true, 2); }
 
 bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame,
@@ -669,7 +786,11 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
         }
         if (window) window->wait_us += static_cast<unsigned long>(esp_timer_get_time()-wait_started);
         if (i == discard_frames) {
-            if (window) window->dequeued_us = esp_timer_get_time();
+            if (window) {
+                window->dequeued_us = esp_timer_get_time();
+                if (mmap_buffers_.size() > 1)
+                    window->queued_us = mmap_buffers_[buf.index].queued_us;
+            }
             // Save a frame copy in PSRAM. The streaming owner can lend
             // the exact-sized JPEG-aligned allocation from its previous frame.
             // Non-streaming boards retain their existing allocation path.
@@ -1005,13 +1126,7 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
             else window->requeued_us = queue_us;
         }
     }
-    if (recovery_enabled_) {
-        consecutive_capture_errors_ = 0;
-        if (recovery_attempts_) {
-            ESP_LOGI(TAG,"[CAMERA_FAULT] recovery confirmed by frame attempt=%u",recovery_attempts_);
-            recovery_attempts_ = 0;
-        }
-    }
+    ConfirmCapture();
 
     if (!preview)
         return true;

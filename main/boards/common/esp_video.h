@@ -39,9 +39,38 @@ protected:
     struct CaptureWindow {
         int64_t queued_us = -1, dequeued_us = -1, requeued_us = -1;
         unsigned long wait_us = 0, buffer_us = 0;
+        unsigned extra_discarded = 0; // actual discards in the borrowed path
     };
     bool CaptureFrame(bool preview, int discard_frames, bool reuse_aligned_frame = false,
                       CaptureWindow* window = nullptr);
+    // One outstanding DMA loan at most. The board must destroy/reset it
+    // before destroying the camera. Moving the token transfers QBUF duty;
+    // no mutex or task-owned resource is transferred between callers.
+    class BorrowedFrame {
+    public:
+        BorrowedFrame() = default;
+        ~BorrowedFrame();
+        BorrowedFrame(const BorrowedFrame&) = delete;
+        BorrowedFrame& operator=(const BorrowedFrame&) = delete;
+        BorrowedFrame(BorrowedFrame&& other) noexcept;
+        BorrowedFrame& operator=(BorrowedFrame&& other) noexcept;
+        bool Reset();
+        const uint8_t* Pixels() const { return pixels_; }
+        size_t Size() const { return size_; }
+        uint32_t Format() const { return format_; }
+    private:
+        friend class EspVideo;
+        EspVideo* owner_ = nullptr;
+        uint32_t index_ = 0, format_ = 0;
+        const uint8_t* pixels_ = nullptr;
+        size_t size_ = 0;
+    };
+    // Call under capture_mutex_; only raw QVGA YUV422 without software
+    // rotation/byte swap can be loaned. The ordinary copy path is unchanged.
+    bool CanBorrowCapture() const;
+    bool BorrowCaptureFrame(int discard_frames, int64_t max_queue_age_us,
+                            BorrowedFrame& out, CaptureWindow& window);
+    bool CaptureBufferBorrowed() const { return borrowed_; }
     size_t CaptureBufferCount() const { return mmap_buffers_.size(); }
     int VideoFd() const { return capture_disabled_ ? -1 : video_fd_; }
     bool CaptureRecoveryPending() const { return recovery_pending_.load(std::memory_order_acquire); }
@@ -72,7 +101,12 @@ private:
     struct MmapBuffer {
         void* start = nullptr;
         size_t length = 0;
+        int64_t queued_us = -1;
     };
+    bool borrowed_ = false;
+    uint32_t borrowed_index_ = 0;
+    bool ReturnBorrowedCapture(uint32_t index);
+    void ConfirmCapture();
     std::vector<MmapBuffer> mmap_buffers_;
     bool AllocateAndStartCapture(uint32_t count);
     bool StartCaptureForDimensions(uint32_t count, uint32_t width, uint32_t height);

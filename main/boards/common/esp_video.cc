@@ -713,14 +713,12 @@ bool EspVideo::BorrowCaptureFrame(int discard_frames, int64_t max_queue_age_us,
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
-        const auto start = esp_timer_get_time();
         if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
             ESP_LOGE(TAG, "[CAMERA_FAULT] loan DQBUF failed errno=%d", errno);
             NoteCaptureFailure(false);
             return false;
         }
         const auto now = esp_timer_get_time();
-        window.wait_us += static_cast<unsigned long>(now - start);
         if (buf.index >= mmap_buffers_.size() || !mmap_buffers_[buf.index].start ||
             buf.bytesused != 320u * 240u * 2u || buf.bytesused > mmap_buffers_[buf.index].length) {
             (void)ReturnCaptureBuffer(buf);
@@ -742,7 +740,6 @@ bool EspVideo::BorrowCaptureFrame(int discard_frames, int64_t max_queue_age_us,
         out.pixels_ = static_cast<const uint8_t*>(b.start);
         out.size_ = buf.bytesused;
         out.format_ = sensor_format_ == V4L2_PIX_FMT_YUV422P ? V4L2_PIX_FMT_YUYV : sensor_format_;
-        window.buffer_us = static_cast<unsigned long>(esp_timer_get_time() - now);
         ConfirmCapture();
         return true;
     }
@@ -770,7 +767,6 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
-        const int64_t wait_started = window ? esp_timer_get_time() : 0;
         if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
             ESP_LOGE(TAG, "[CAMERA_FAULT] DQBUF failed errno=%d", errno);
             NoteCaptureFailure(false);
@@ -784,7 +780,6 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
             NoteCaptureFailure(false);
             return false;
         }
-        if (window) window->wait_us += static_cast<unsigned long>(esp_timer_get_time()-wait_started);
         if (i == discard_frames) {
             if (window) {
                 window->dequeued_us = esp_timer_get_time();
@@ -1116,8 +1111,6 @@ bool EspVideo::CaptureFrame(bool preview, int discard_frames, bool reuse_aligned
         }
 
         const int64_t queue_us = window ? esp_timer_get_time() : -1;
-        if (window && i == discard_frames && window->dequeued_us >= 0)
-            window->buffer_us = static_cast<unsigned long>(queue_us-window->dequeued_us);
         if (!ReturnCaptureBuffer(buf)) {
             if (window) *window = {};
             if (recovery_enabled_) return false;

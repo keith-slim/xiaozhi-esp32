@@ -134,6 +134,9 @@ bool Application::SetDeviceStateInternal(DeviceState state, bool local_reply_han
     // A text-only WebSocket announcement goes directly from CONNECTING to
     // SPEAKING. Permit that one transition without entering LISTENING or
     // enabling the microphone; ordinary conversations retain strict rules.
+    if (IsPerceptionTestMode() && !low_battery_mode_.load() &&
+        (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+         state == kDeviceStateSpeaking || state == kDeviceStateNotifying)) return false;
     const bool standalone_speech =
         state == kDeviceStateSpeaking && IsAnnouncementActive();
     const auto previous = GetDeviceState();
@@ -200,6 +203,7 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
     };
     callbacks.on_wake_word_detected = [this](const std::string& wake_word) {
+        perception_test_wake_discard_.store(IsPerceptionTestMode());
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
@@ -629,7 +633,7 @@ void Application::HandleNetworkDisconnectedEvent() {
 }
 
 void Application::MaybeReconnectAudioChannel() {
-    if (low_battery_mode_.load()) return;
+    if (low_battery_mode_.load() || IsPerceptionTestMode()) return;
     if (wake_reply_cache_.Busy()) {
         if (network_.ReconnectPending()) wake_reply_cache_.Cancel();
         return;
@@ -1306,14 +1310,14 @@ void Application::DismissAlert() {
     }
 }
 
-void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
+void Application::ToggleChatState() { if (!IsPerceptionTestMode()) xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
 
-void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
+void Application::StartListening() { if (!IsPerceptionTestMode()) xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
-    if (low_battery_mode_.load()) return;
+    if (low_battery_mode_.load() || IsPerceptionTestMode()) return;
     if (connection_attempt_.Busy() && GetDeviceState() == kDeviceStateIdle) return;
     if (DeferForWakeReply(DeferredWakeReplyAction::Toggle)) return;
     auto state = GetDeviceState();
@@ -1386,7 +1390,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
-    if (low_battery_mode_.load()) return;
+    if (low_battery_mode_.load() || IsPerceptionTestMode()) return;
     if (connection_attempt_.Busy() && GetDeviceState() == kDeviceStateIdle) return;
     if (DeferForWakeReply(DeferredWakeReplyAction::Start)) return;
     auto state = GetDeviceState();
@@ -1451,7 +1455,15 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    const bool discard = perception_test_wake_discard_.exchange(false);
     if (low_battery_mode_.load()) return;
+    if (discard || IsPerceptionTestMode()) {
+        // Detection stops itself after a hit. Re-arm normally, but never
+        // forward a test-mode wake to the board, greeting, DOA or conversation.
+        if (GetDeviceState() == kDeviceStateIdle)
+            audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
     if (DeferForWakeReply(DeferredWakeReplyAction::Detected)) return;
     if (speech_event_.CurrentKind() == AnnouncementKind::WakeReply) return;
     if (!protocol_) {
@@ -1596,6 +1608,7 @@ void Application::ResumeWakeReplyDeferred() {
 }
 
 void Application::TickWakeReplyPreparation() {
+    if (IsPerceptionTestMode()) return;
     const bool manual = wake_reply_cache_.ExplicitPreparation();
     const bool board_allowed = manual
         ? (stackchan_wake_reply_manual_prepare_allowed && stackchan_wake_reply_manual_prepare_allowed())
@@ -1684,7 +1697,7 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
 }
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word, bool skip_popup) {
-    if (low_battery_mode_.load()) return;
+    if (low_battery_mode_.load() || IsPerceptionTestMode()) return;
     if (connection_attempt_.Busy()) {
         wake_word_after_announcement_ = wake_word;
         wake_word_handoff_pending_ = true;
@@ -1990,6 +2003,7 @@ void Application::ConfigureWakeWordForListening() {
 }
 
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+    if (IsPerceptionTestMode()) return;
     if (connection_attempt_.Busy() || GetDeviceState() != kDeviceStateIdle || IsAnnouncementActive() || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
@@ -2070,6 +2084,30 @@ const char* Application::AnnouncementLogTag(const char* server_kind) const {
         ? "weather_change" : server_kind;
 }
 
+bool Application::BeginPerceptionTest() {
+    // Owner task serializes this admission with wake/connection handlers.
+    // The same mutex excludes cross-task standalone announcement admission.
+    std::lock_guard<std::mutex> admission(wake_reply_admission_mutex_);
+    if (IsPerceptionTestMode() || low_battery_mode_.load() || !startup_completed_ ||
+        pending_startup_wake_word_hint_ || !network_.Connected() || !protocol_ ||
+        GetDeviceState() != kDeviceStateIdle || ConnectionReserved() ||
+        network_.ReconnectPending() || wake_reply_cache_.Busy() || wake_reply_cache_.Saving() ||
+        wake_word_handoff_pending_.load() || !pending_wake_word_greeting_.empty() ||
+        deferred_wake_reply_action_.load() != DeferredWakeReplyAction::None ||
+        IsAnnouncementActive() || notify_player_.IsBusy() || !audio_service_.IsPlaybackIdle())
+        return false;
+    perception_test_mode_.store(true);
+    return true;
+}
+
+void Application::EndPerceptionTest() {
+    if (!IsPerceptionTestMode()) return;
+    // Discard queued button requests; the wake callback itself records whether
+    // it was received during the test, even if handled after this transition.
+    xEventGroupClearBits(event_group_, MAIN_EVENT_TOGGLE_CHAT | MAIN_EVENT_START_LISTENING);
+    perception_test_mode_.store(false);
+}
+
 bool Application::SetLowBatteryMode(bool active) {
     if (low_battery_mode_.exchange(active) == active) return true;
     if (active) wake_reply_cache_.Cancel();
@@ -2139,6 +2177,7 @@ bool Application::RequestAnnouncement(const char* kind, const char* text, bool m
     AnnouncementKind requested = announcement::Parse(kind);
     if (requested == AnnouncementKind::None || requested == AnnouncementKind::WakeReply) return false;
     const bool low_battery = requested == AnnouncementKind::LowBattery;
+    if (IsPerceptionTestMode() && !low_battery) return false;
     if (low_battery_mode_.load() != low_battery ||
         (low_battery && !low_battery_prepared_.load())) return false;
     if (requested == AnnouncementKind::Monologue && manual) {
@@ -2633,7 +2672,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
-    if (low_battery_mode_.load()) return;
+    if (low_battery_mode_.load() || IsPerceptionTestMode()) return;
     if (!protocol_) {
         return;
     }
@@ -2671,6 +2710,7 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
+    if (IsPerceptionTestMode()) return false;
     if (ConnectionReserved() || wake_reply_cache_.Busy() || wake_reply_cache_.Saving()) return false;
     if (GetDeviceState() != kDeviceStateIdle) {
         return false;

@@ -148,6 +148,10 @@ public:
     bool RequestAnnouncement(const char* kind, const char* text, bool manual = false,
                              SpeechEventReceipt* receipt = nullptr, AudioActivityToken activity = {});
     // StackChan-only shutdown scene admission. No other board enables it.
+    // StackChan diagnostic admission: start/end on the application owner task.
+    bool BeginPerceptionTest();
+    void EndPerceptionTest();
+    bool IsPerceptionTestMode() const { return perception_test_mode_.load(); }
     bool SetLowBatteryMode(bool active);
     bool IsLowBatteryMode() const { return low_battery_mode_.load(); }
     // End only the current conversation at its playback boundary, and stop
@@ -253,6 +257,8 @@ private:
     // Local log identity only; the weather utterance still uses server monologue.
     std::atomic<unsigned> weather_log_generation_{0};
     const char* AnnouncementLogTag(const char* server_kind) const;
+    std::atomic<bool> perception_test_mode_{false};
+    std::atomic<bool> perception_test_wake_discard_{false};
     std::atomic<bool> low_battery_mode_{false};
     std::atomic<unsigned> remote_mcp_generation_{0}; // current open WebSocket only
     std::atomic<bool> low_battery_prepared_{false};

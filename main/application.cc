@@ -1049,8 +1049,11 @@ void Application::InitializeProtocol(bool use_mqtt) {
                 const unsigned generation = protocol_ ? protocol_->callback_generation() : 0;
                 // A stale socket callback must not identify the next utterance.
                 const auto managed = generation && event.transport_generation == generation ? event.activity.generation : 0;
-                ESP_LOGI(TAG, "[SPEECH] kind=%s phase=tts_%s managed_id=%lu transport=ws12800",
-                         AnnouncementLogTag(kind_tag), state->valuestring, static_cast<unsigned long>(managed));
+                // Conversation activity is main-task owned. Its TTS boundaries
+                // are logged below after the socket generation has been validated.
+                if (event.id || std::strcmp(kind_tag, "conversation") != 0)
+                    ESP_LOGI(TAG, "[SPEECH] kind=%s phase=tts_%s managed_id=%lu transport=ws12800",
+                             AnnouncementLogTag(kind_tag), state->valuestring, static_cast<unsigned long>(managed));
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 const bool normal = cJSON_IsString(speech_kind) &&
@@ -1065,6 +1068,9 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     if (!protocol_ || protocol_->connection_generation() != generation) return;
                     const auto event = speech_event_.Current();
                     if (event.id && event.transport_generation != generation) return;
+                    if (!event.id && conversation_.activity)
+                        ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=tts_start managed_id=%lu transport=ws12800",
+                                 static_cast<unsigned long>(conversation_.activity.generation));
                     conversation_.normal_tts_generation = normal && !IsAnnouncementActive() ? generation : 0;
                     conversation_.tts_remark_session.clear();
                     aborted_ = false;
@@ -1098,6 +1104,9 @@ void Application::InitializeProtocol(bool use_mqtt) {
                     const auto speech = speech_event_.Current();
                     if (GetDeviceState() != kDeviceStateSpeaking ||
                         (speech.id && speech.transport_generation != generation)) return;
+                    if (!speech.id && conversation_.activity)
+                        ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=tts_stop managed_id=%lu transport=ws12800",
+                                 static_cast<unsigned long>(conversation_.activity.generation));
                     conversation_.tts_remark_session.clear();
                     if (!authorization.empty() && !IsAnnouncementActive() && !aborted_ &&
                         generation != 0 && conversation_.normal_tts_generation == generation && protocol_ &&
@@ -2380,10 +2389,14 @@ void Application::FinishConversationPlayback() {
     if (!IsAnnouncementActive() && !aborted_ && !conversation_.tts_remark_session.empty() &&
         audio_service_.GetPlaybackDiagnostics().output > 0) {
         conversation_.ConfirmRemark();
-        ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=remark_eligible");
+        ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=remark_eligible managed_id=%lu",
+                 static_cast<unsigned long>(conversation_.activity.generation));
     }
     conversation_.ClearTtsAuthorization();
     ReportTtsDiagnostics("playback_drained", true);
+    if (conversation_.activity)
+        ESP_LOGI(TAG, "[SPEECH] kind=conversation phase=turn_playback_completed managed_id=%lu",
+                 static_cast<unsigned long>(conversation_.activity.generation));
     if (conversation_.quiet_end_pending) {
         CloseQuietConversation();
     } else {

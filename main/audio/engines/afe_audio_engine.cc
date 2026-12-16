@@ -29,6 +29,7 @@ extern "C" {
 const char* stackchan_wake_wakenet_model(void) __attribute__((weak));
 void stackchan_wake_afe_created(const char* wakenet_model) __attribute__((weak));
 bool stackchan_wake_micro_active(void) __attribute__((weak));
+bool stackchan_wake_display_name(char* name, size_t capacity) __attribute__((weak));
 uint32_t stackchan_wake_generation(void) __attribute__((weak));
 int stackchan_wake_micro_feed(const int16_t* samples, size_t count, char* name,
                               size_t capacity) __attribute__((weak));
@@ -494,7 +495,20 @@ void AfeAudioEngine::EnableDeviceAec(bool enable) {
 bool AfeAudioEngine::HasWakeWord() const { return wake_detector_ != WakeDetector::kNone; }
 
 std::vector<std::string> AfeAudioEngine::GetWakeWords() const {
-    return custom_wake_word_ ? custom_wake_word_->GetWakeWords() : wake_words_;
+    if (custom_wake_word_) {
+        return custom_wake_word_->GetWakeWords();
+    }
+#if CONFIG_WAKE_WORD_SWITCHING
+    // Custom micro model announces its registered call name; WakeNet
+    // keeps the existing esp_srmodel wake words below.
+    if (stackchan_wake_display_name) {
+        char name[128] = {};
+        if (stackchan_wake_display_name(name, sizeof(name)) && name[0] != '\0') {
+            return {name};
+        }
+    }
+#endif
+    return wake_words_;
 }
 
 bool AfeAudioEngine::IsWakeWordDetectionEnabled() const {

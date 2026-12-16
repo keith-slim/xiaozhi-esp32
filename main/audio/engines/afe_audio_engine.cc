@@ -22,6 +22,28 @@
 
 extern "C" void stackchan_nvs_commit_observer(void) __attribute__((weak));
 
+#if CONFIG_WAKE_WORD_SWITCHING
+// Optional runtime wake-word model switching (StackChan budoux). Weak so
+// other boards sharing this engine link and behave exactly as before.
+extern "C" {
+const char* stackchan_wake_wakenet_model(void) __attribute__((weak));
+void stackchan_wake_afe_created(const char* wakenet_model) __attribute__((weak));
+bool stackchan_wake_micro_active(void) __attribute__((weak));
+uint32_t stackchan_wake_generation(void) __attribute__((weak));
+int stackchan_wake_micro_feed(const int16_t* samples, size_t count, char* name,
+                              size_t capacity) __attribute__((weak));
+}
+namespace {
+bool WakeSwitchingAvailable() {
+    return stackchan_wake_wakenet_model && stackchan_wake_micro_active &&
+           stackchan_wake_micro_feed;
+}
+bool MicroWakeActive() {
+    return WakeSwitchingAvailable() && stackchan_wake_micro_active();
+}
+}  // namespace
+#endif
+
 namespace WakeNetThreshold {
 namespace {
 constexpr char kNamespace[] = "audio";
@@ -252,6 +274,23 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         if (!wakenet_models.empty()) {
             afe_config->wakenet_model_name = wakenet_models[0];
         }
+#if CONFIG_WAKE_WORD_SWITCHING
+        // Only the selected WakeNet model is loaded into the AFE; the rest
+        // stay packed in assets. Switching WakeNet models needs a reboot.
+        if (WakeSwitchingAvailable()) {
+            const char* wanted = stackchan_wake_wakenet_model();
+            for (char* name : wakenet_models) {
+                if (wanted && std::strcmp(name, wanted) == 0) {
+                    afe_config->wakenet_model_name = name;
+                    break;
+                }
+            }
+            if (wanted && std::strcmp(afe_config->wakenet_model_name, wanted) != 0) {
+                ESP_LOGW(TAG, "Selected WakeNet model %s not packed; using %s", wanted,
+                         afe_config->wakenet_model_name);
+            }
+        } else
+#endif
         if (wakenet_models.size() > 1) {
             afe_config->wakenet_model_name_2 = wakenet_models[1];
         }
@@ -292,6 +331,9 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     if (afe_iface_ != nullptr) {
         afe_data_ = afe_iface_->create_from_config(afe_config);
     }
+#if CONFIG_WAKE_WORD_SWITCHING
+    afe_config_wakenet_model_ = afe_config->wakenet_model_name;
+#endif
     afe_config_free(afe_config);
 
     if (afe_iface_ == nullptr || afe_data_ == nullptr) {
@@ -307,6 +349,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         applied_wake_threshold_ = WakeNetThreshold::kDefault;
         attempted_wake_threshold_ = -1;
         afe_iface_->disable_wakenet(afe_data_);
+#if CONFIG_WAKE_WORD_SWITCHING
+        if (stackchan_wake_afe_created && afe_config_wakenet_model_) {
+            stackchan_wake_afe_created(afe_config_wakenet_model_);
+        }
+#endif
     }
     if (codec_->input_reference()) {
         afe_iface_->disable_aec(afe_data_);
@@ -514,7 +561,11 @@ void AfeAudioEngine::UpdateAecState() {
 void AfeAudioEngine::ApplyAfeControls() {
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if (wake_detector_ == WakeDetector::kWakeNet) {
-        if (bits & kWakeWordEnabled) {
+        bool enable = (bits & kWakeWordEnabled) != 0;
+#if CONFIG_WAKE_WORD_SWITCHING
+        if (MicroWakeActive()) enable = false;
+#endif
+        if (enable) {
             afe_iface_->enable_wakenet(afe_data_);
         } else {
             afe_iface_->disable_wakenet(afe_data_);
@@ -604,6 +655,13 @@ void AfeAudioEngine::ProcessingTask() {
         if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
             continue;
         }
+#if CONFIG_WAKE_WORD_SWITCHING
+        if (stackchan_wake_generation &&
+            stackchan_wake_generation() != applied_wake_generation_) {
+            applied_wake_generation_ = stackchan_wake_generation();
+            afe_control_dirty_ = true;
+        }
+#endif
         if (afe_control_dirty_.exchange(false)) {
             // WakeNet/AEC toggles are not safe against a concurrent fetch,
             // so they are applied here, in the task that owns the fetch side.
@@ -651,6 +709,26 @@ void AfeAudioEngine::ProcessingTask() {
 }
 
 void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+#if CONFIG_WAKE_WORD_SWITCHING
+    if (wake_detector_ == WakeDetector::kWakeNet && MicroWakeActive()) {
+        char name[64] = {};
+        const int rc = stackchan_wake_micro_feed(
+            result->data, result->data_size / sizeof(int16_t), name, sizeof(name));
+        if (rc < 0) {
+            // Detector failed; re-enable WakeNet as fallback.
+            afe_control_dirty_ = true;
+            return;
+        }
+        if (rc == 0) return;
+        last_detected_wake_word_ = name[0] ? name : "micro";
+        xEventGroupClearBits(event_group_, kWakeWordEnabled);
+        UpdateActiveState();
+        if (wake_word_detected_callback_) {
+            wake_word_detected_callback_(last_detected_wake_word_);
+        }
+        return;
+    }
+#endif
     if (wake_detector_ == WakeDetector::kMultiNet) {
         custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t));
         return;

@@ -83,6 +83,10 @@ private:
     WakeDetector wake_detector_ = WakeDetector::kNone;
     int wake_model_count_ = 0;
     int applied_wake_threshold_ = 0;
+#if CONFIG_WAKE_WORD_SWITCHING
+    const char* afe_config_wakenet_model_ = nullptr;
+    uint32_t applied_wake_generation_ = 0;
+#endif
     int attempted_wake_threshold_ = -1;
 
     std::unique_ptr<CustomWakeWord> custom_wake_word_;

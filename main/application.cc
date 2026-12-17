@@ -1938,14 +1938,15 @@ void Application::ShowStartupWakeWordHint() {
     ESP_LOGI(TAG, "Startup wake word hint: %s", message.c_str());
     LogMemorySnapshot("before_startup_announcement");
     // Use the same bounded 12800 announcement API as touch wake and Web test.
-    // The server owns its audio-synced captions; do not duplicate them locally.
-    if (dedicated_startup && RequestAnnouncement("startup", message.c_str())) {
+    // The server caption arrives well after audio starts (measured ~0.94 s),
+    // so show the known hint text locally at once; the server caption
+    // replaces it, and the five-second timer below is the backstop removal
+    // if the announcement fails or no caption ever arrives. Timed removal
+    // only clears the bubble if its revision is still the hint's.
+    const bool announced = dedicated_startup && RequestAnnouncement("startup", message.c_str());
+    if (announced) {
         ESP_LOGI(TAG, "[STARTUP] spoken announcement queued via WebSocket");
-        return;
     }
-    // No transport available: retain the original five-second local hint.
-    // Use a separate message role only so timed removal cannot erase a newer
-    // conversation subtitle.
     display->SetChatMessage(dedicated_startup ? "startup_hint" : "assistant", message.c_str());
     startup_wake_word_hint_message_ = std::move(message);
     if (startup_wake_word_hint_timer_ == nullptr) {

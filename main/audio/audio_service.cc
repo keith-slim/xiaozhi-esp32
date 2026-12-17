@@ -535,6 +535,20 @@ void AudioService::AudioOutputTask() {
             pcm_subtitle_clock = callbacks_.on_speech_before_write(
                 generation, static_cast<uint32_t>(before_write_samples * 1000 / output_rate));
         }
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+        // Publish the mouth level before the blocking codec write, like the
+        // subtitle clock above; after the write it lags audible PCM by a
+        // frame plus the update/LVGL cadence.
+        if (stackchan_speech_pcm_average && !task.pcm.empty() &&
+            task.playback_id == 0 &&
+            generation == playback_generation_.load()) {
+            uint64_t energy = 0;
+            for (int16_t value : task.pcm)
+                energy += static_cast<uint32_t>(value < 0 ? -value : value);
+            stackchan_speech_pcm_average(
+                static_cast<uint32_t>(energy / task.pcm.size()));
+        }
+#endif
         const int64_t output_started = esp_timer_get_time();
         codec_->OutputData(task.pcm);
         const int64_t output_finished = esp_timer_get_time();
@@ -603,13 +617,6 @@ void AudioService::AudioOutputTask() {
                         }
                         pos = end;
                     }
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
-                    if (stackchan_speech_pcm_average && !task.pcm.empty() &&
-                        generation == playback_generation_.load()) {
-                        stackchan_speech_pcm_average(
-                            static_cast<uint32_t>(total_energy / task.pcm.size()));
-                    }
-#endif
                 }
             }
         }

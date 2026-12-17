@@ -17,6 +17,7 @@
 #include "conversation_audio_settings.h"
 #include <nvs.h>
 #include "wake_words/custom_wake_word.h"
+extern "C" bool stackchan_speech_playing() __attribute__((weak));
 
 #define TAG "AfeAudioEngine"
 
@@ -725,6 +726,16 @@ void AfeAudioEngine::ProcessingTask() {
 void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
 #if CONFIG_WAKE_WORD_SWITCHING
     if (wake_detector_ == WakeDetector::kWakeNet && MicroWakeActive()) {
+        // While speaker PCM flows, thin inference to every third frame:
+        // AFE+micro measured ~26 ms process per 32 ms frame on core1,
+        // starving the prio3 update/LVGL tasks (mouth/bubble lagged the
+        // whole utterance). Wake interruption during standalone speech
+        // still works, just at a reduced rate.
+        static uint32_t speech_feed_counter = 0;
+        if (stackchan_speech_playing && stackchan_speech_playing() &&
+            (++speech_feed_counter % 3) != 0) {
+            return;
+        }
         char name[64] = {};
         const int rc = stackchan_wake_micro_feed(
             result->data, result->data_size / sizeof(int16_t), name, sizeof(name));

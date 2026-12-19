@@ -1485,6 +1485,15 @@ void Application::HandleWakeWordDetectedEvent() {
     }
     if (DeferForWakeReply(DeferredWakeReplyAction::Detected)) return;
     if (speech_event_.CurrentKind() == AnnouncementKind::WakeReply) return;
+    // The startup hint speaks the wake word itself. While it is playing,
+    // a detection is the device hearing itself (AEC has not converged
+    // yet at boot), not the user. Discard it; the Idle transition after
+    // the announcement re-enables detection.
+    if (speech_event_.CurrentKind() == AnnouncementKind::Startup &&
+        GetDeviceState() == kDeviceStateSpeaking) {
+        ESP_LOGI(TAG, "[STARTUP] discarding self wake-word detection");
+        return;
+    }
     if (!protocol_) {
         return;
     }
@@ -1877,7 +1886,10 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
-            if (speech_event_.CurrentKind() == AnnouncementKind::WakeReply) {
+            if (speech_event_.CurrentKind() == AnnouncementKind::WakeReply ||
+                speech_event_.CurrentKind() == AnnouncementKind::Startup) {
+                // Startup hint contains the wake word; do not listen to
+                // ourselves while speaking it. Idle re-enables detection.
                 audio_service_.EnableVoiceProcessing(false);
                 audio_service_.EnableWakeWordDetection(false);
                 break;

@@ -1,4 +1,5 @@
 #include "afe_audio_engine.h"
+#include "afe_aec_policy.h"
 
 #include <algorithm>
 #include <cassert>
@@ -575,20 +576,25 @@ void AfeAudioEngine::UpdateAecState() {
 
 void AfeAudioEngine::ApplyAfeControls() {
     EventBits_t bits = xEventGroupGetBits(event_group_);
-    if (wake_detector_ == WakeDetector::kWakeNet) {
-        bool enable = (bits & kWakeWordEnabled) != 0;
+    const bool wake_enabled = (bits & kWakeWordEnabled) != 0;
+    const bool voice_enabled = (bits & kVoiceProcessingEnabled) != 0;
+    bool micro_active = false;
 #if CONFIG_WAKE_WORD_SWITCHING
-        if (MicroWakeActive()) enable = false;
+    micro_active = wake_detector_ == WakeDetector::kWakeNet && MicroWakeActive();
 #endif
-        if (enable) {
+    if (wake_detector_ == WakeDetector::kWakeNet) {
+        if (wake_enabled && !micro_active) {
             afe_iface_->enable_wakenet(afe_data_);
         } else {
             afe_iface_->disable_wakenet(afe_data_);
         }
     }
     if (codec_->input_reference()) {
-        const bool enable_aec = (bits & kWakeWordEnabled) ||
-                                (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+        // Keep the detector PCM free of the aggressive AEC NLP during
+        // microWakeWord-only standby. Voice processing and WakeNet retain
+        // their previous AEC behavior, including overlapping wake/voice.
+        const bool enable_aec = afe_audio_policy::ShouldEnableAec(
+            wake_enabled, micro_active, voice_enabled, device_aec_enabled_.load());
         if (enable_aec) {
             afe_iface_->enable_aec(afe_data_);
         } else {

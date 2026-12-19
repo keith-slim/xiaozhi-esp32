@@ -142,7 +142,7 @@ void McpServer::AddUserOnlyTools() {
                         return true;
                     });
 
-#if !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN && !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     // Firmware upgrade
     AddUserOnlyTool(
         "self.upgrade_firmware",

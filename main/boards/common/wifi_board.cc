@@ -21,7 +21,7 @@
 #include "blufi.h"
 #endif
 
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
 // Optional StackChan-specific IP policy. Other xiaozhi boards retain their
 // original DHCP behavior without requiring StackChan to be linked.
 extern "C" esp_err_t stackchan_apply_saved_station_ip(const char* ssid)
@@ -83,7 +83,7 @@ void WifiBoard::StartNetwork() {
                 OnNetworkEvent(NetworkEvent::Scanning);
                 break;
             case WifiEvent::Connecting:
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
                 // Called before esp_wifi_connect() for each selected SSID.
                 if (stackchan_apply_saved_station_ip) {
                     const esp_err_t ip_err = stackchan_apply_saved_station_ip(data.c_str());

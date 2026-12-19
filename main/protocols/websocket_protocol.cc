@@ -3,7 +3,7 @@
 #include "audio/opus_stream_format.h"
 #include "board.h"
 #include "settings.h"
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
 #include "audio/conversation_audio_settings.h"
 #endif
 #include "system_info.h"
@@ -257,7 +257,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
     socket->SetHeader("Protocol-Version", std::to_string(version_.load()).c_str());
     socket->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     socket->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     const int vad = ConversationAudio::Get().vad_mode;
     socket->SetHeader("X-StackChan-VAD", vad == 0 ? "low" : vad == 2 ? "high" : "default");
     ESP_LOGI(TAG, "[CONV_AUDIO] Gemini VAD requested=%d", vad);
@@ -291,7 +291,7 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
         if (generation != websocket_generation_.load()) return;
         if (first_frame) {
             first_frame = false;
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
             // The pinned esp-ml307 transport creates tcp_receive at priority 1.
             // Raise only this board's actual TCP receive task (not modem/other
             // transports). Match the Opus worker; input and application remain above it.

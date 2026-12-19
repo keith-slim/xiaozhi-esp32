@@ -15,7 +15,7 @@
 #include "websocket_protocol.h"
 #include "task_memory.h"
 #include <esp_app_desc.h>
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
 #include <stackchan/config/server_boot_policy.h>
 #endif
 
@@ -55,7 +55,7 @@ namespace {
 // one that is already listening or speaking. Standalone speech still accepts
 // the existing wake-word handoff. Realtime microphone/AEC is independent.
 bool SuppressConversationWakeWord(DeviceState state, bool standalone) {
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     return !standalone && (state == kDeviceStateListening || state == kDeviceStateSpeaking);
 #else
     (void)state;
@@ -549,7 +549,7 @@ void Application::Run() {
             // Keep memory-low-watermark diagnostics without repeating identical
             // healthy heap reports every ten seconds on the StackChan console.
             if (clock_ticks_ % 10 == 0) {
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
                 static size_t last_reported_min = std::numeric_limits<size_t>::max();
                 const size_t minimum = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
                 if (minimum < last_reported_min) {
@@ -727,7 +727,7 @@ void Application::ActivationTask() {
 
     bool direct = false;
     bool use_mqtt = false;
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     using stackchan::config::server_boot::Protocol;
     const auto stored = stackchan::config::server_boot::ReadDirectProtocol();
     if (stored != Protocol::Legacy) {
@@ -1099,7 +1099,7 @@ void Application::InitializeProtocol(bool use_mqtt) {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 // The final PCM drain report contains the same cumulative
                 // counters; retain interim stall/error diagnostics separately.
-#if !CONFIG_BOARD_TYPE_STACKCHAN && !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if !CONFIG_BOARD_TYPE_STACKCHAN && !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN && !CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
                 ReportTtsDiagnostics("tts_stop");
 #endif
                 const auto remark = cJSON_GetObjectItem(root, "remark_session");
@@ -2648,7 +2648,7 @@ void Application::Reboot() {
 }
 
 bool Application::UpgradeFirmware(const std::string& url, const std::string& version) {
-#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     (void)url;
     (void)version;
     ESP_LOGW(TAG, "Firmware download is disabled on StackChan");
@@ -2863,7 +2863,7 @@ void Application::ConnectAudioChannel(bool reconnect, ConnectionAttempt::Continu
         return;
     }
     if (!reconnect && AudioChannelReady()) { continuation(true); return; }
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     if (is_websocket_protocol_) {
         connection_reconnect_ = reconnect;
         if (!connection_attempt_.Begin(std::move(continuation))) return;

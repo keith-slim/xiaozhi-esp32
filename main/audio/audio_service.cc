@@ -4,7 +4,7 @@
 #include "opus_stream_format.h"
 #include "opus_frame_decoder.h"
 #include "task_memory.h"
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
 #include "audio_signal_stats.h"
 #endif
 #include <esp_log.h>
@@ -12,7 +12,7 @@
 #include <algorithm>
 #include <cstring>
 
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
 // Optional Stage1 display hook: the same PCM energy already used for subtitle
 // phrase boundaries drives lip sync. No extra audio scan or playback task.
 extern "C" void stackchan_speech_pcm_average(uint32_t average) __attribute__((weak));
@@ -33,7 +33,7 @@ extern "C" void stackchan_speech_pcm_average(uint32_t average) __attribute__((we
 
 #define TAG "AudioService"
 
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
 static void LogAudioSignal(const char* stage, AudioSignalStats& stats) {
     if (stats.Frames() == 0) return;
     ESP_LOGI(TAG, "[PCM_DIAG] stage=%s frames=%lu rms=%lu peak=%lu zero=%lu repeat_hash=%lu",
@@ -210,7 +210,7 @@ bool AudioService::Start() {
     LogAudioMemory("before_opus_task");
     // Keep the original 24 KiB: actual listening traffic overflowed 16 KiB.
     // Only StackChan opts into PSRAM for now; other boards keep their old placement.
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     constexpr bool prefer_psram = true;
 #else
     constexpr bool prefer_psram = false;
@@ -325,7 +325,7 @@ void AudioService::AudioInputTask() {
     uint32_t feed_max_us = 0;
     uint32_t input_frames = 0;
     uint32_t read_failures = 0;
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     AudioSignalStats mic1_stats;
     AudioSignalStats mic2_stats;
 #endif
@@ -359,7 +359,7 @@ void AudioService::AudioInputTask() {
                  audio_output_task_handle_ ? (unsigned)uxTaskGetStackHighWaterMark(audio_output_task_handle_) : 0u,
                  opus_codec_task_handle_ ? (unsigned)uxTaskGetStackHighWaterMark(opus_codec_task_handle_) : 0u);
 #endif
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
         LogAudioSignal("mic1_16k", mic1_stats);
         LogAudioSignal("mic2_16k", mic2_stats);
 #endif
@@ -438,7 +438,7 @@ void AudioService::AudioInputTask() {
             const bool read_ok = ReadAudioData(capture_data, 16000, samples);
             const int64_t read_end = esp_timer_get_time();
             if (read_ok) {
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
                 const size_t channels = codec_->input_channels();
                 const size_t microphone_channels = channels - (codec_->input_reference() ? 1u : 0u);
                 // The StackChan board copies MIC1/MIC2 into a bounded PSRAM
@@ -536,7 +536,7 @@ void AudioService::AudioOutputTask() {
             pcm_subtitle_clock = callbacks_.on_speech_before_write(
                 generation, static_cast<uint32_t>(before_write_samples * 1000 / output_rate));
         }
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
         // Publish the mouth level before the blocking codec write, like the
         // subtitle clock above; after the write it lags audible PCM by a
         // frame plus the update/LVGL cadence.
@@ -666,7 +666,7 @@ void AudioService::OpusCodecTask() {
     // Resampler scratch belongs to the codec task; swap rather than allocate
     // and discard an intermediate PCM vector every frame.
     std::vector<int16_t> resample_scratch;
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
     AudioSignalStats encode_stats;
     int64_t encode_stats_at = esp_timer_get_time();
 #endif
@@ -774,7 +774,7 @@ void AudioService::OpusCodecTask() {
             packet->timestamp = task.timestamp;
 
             if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
+#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
                 if (task.type == kAudioTaskTypeEncodeToSendQueue) {
                     encode_stats.Observe(task.pcm.data(), task.pcm.size());
                     const int64_t now = esp_timer_get_time();

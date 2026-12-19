@@ -265,6 +265,7 @@ private:
     bool announcement_subtitles_linger_ = false; // main task only
     std::function<std::string()> wake_word_announcement_provider_;
     wake_reply::Cache wake_reply_cache_;
+    wake_reply::PlaybackReceipt wake_reply_playback_; // main-task ownership
     std::mutex wake_reply_admission_mutex_;
     enum class DeferredWakeReplyAction { None, Detected, Toggle, Start, Invoke };
     std::atomic<DeferredWakeReplyAction> deferred_wake_reply_action_{DeferredWakeReplyAction::None};

@@ -495,7 +495,8 @@ void AudioService::AudioOutputTask() {
         }
 
         AudioTask task;
-        if (wake_reply_pcm_) {
+        const bool local_wake_reply = static_cast<bool>(wake_reply_pcm_);
+        if (local_wake_reply) {
             task.type = kAudioTaskTypeDecodeToPlaybackQueue;
             const size_t count = std::min<size_t>(wake_reply::Rate * OPUS_FRAME_DURATION_MS / 1000,
                 wake_reply_pcm_->count - wake_reply_offset_);
@@ -561,6 +562,7 @@ void AudioService::AudioOutputTask() {
         uint64_t total_samples = 0;
         if (generation == playback_generation_.load() && task.playback_id == 0) {
             total_samples = (speech_output_samples_ += task.pcm.size());
+            if (local_wake_reply) wake_reply_output_samples_ += task.pcm.size();
         }
         lock.unlock();
         if (total_samples != 0) {
@@ -1198,18 +1200,28 @@ void AudioService::ResetDecoder() {
     }
 }
 
-bool AudioService::PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm) {
+bool AudioService::PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm,
+                                 wake_reply::PlaybackReceipt* receipt) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (receipt) *receipt = {};
     if (!pcm || !pcm->data || !pcm->count || pcm->count > wake_reply::MaxSamples ||
         !codec_ || codec_->output_sample_rate() != wake_reply::Rate ||
         service_stopped_.load() || !IsPlaybackDrainedLocked()) return false;
-    ++playback_generation_;
+    const auto generation = ++playback_generation_;
+    if (receipt) *receipt = {generation, pcm->count};
     speech_output_samples_ = 0;
+    wake_reply_output_samples_ = 0;
     wake_reply_pcm_ = std::move(pcm);
     wake_reply_offset_ = 0;
     playback_drained_notified_ = false;
     output_work_cv_.notify_one();
     return true;
+}
+
+bool AudioService::WakeReplyPlaybackCompleted(const wake_reply::PlaybackReceipt& receipt) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return receipt.Completed(playback_generation_.load(), wake_reply_output_samples_,
+                             IsPlaybackDrainedLocked());
 }
 
 bool AudioService::IsPlaybackDrainedLocked() const {

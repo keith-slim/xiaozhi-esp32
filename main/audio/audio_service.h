@@ -20,6 +20,7 @@
 
 #include "audio_codec.h"
 #include "wake_reply_cache.h"
+#include "wake_reply_playback.h"
 #include "audio_debugger.h"
 #include "audio_engine.h"
 #include "fixed_queue.h"
@@ -169,7 +170,9 @@ public:
     bool HasPendingSendPackets();
     void DiscardSendQueue();
     void PlaySound(const std::string_view& sound);
-    bool PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm);
+    bool PlayWakeReply(std::shared_ptr<const wake_reply::Pcm> pcm,
+                       wake_reply::PlaybackReceipt* receipt = nullptr);
+    bool WakeReplyPlaybackCompleted(const wake_reply::PlaybackReceipt& receipt);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
@@ -226,6 +229,7 @@ private:
     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
     std::shared_ptr<const wake_reply::Pcm> wake_reply_pcm_;
     size_t wake_reply_offset_ = 0; // guarded by audio_queue_mutex_
+    size_t wake_reply_output_samples_ = 0; // accepted local reply only; same mutex
     bool decode_in_flight_ = false;
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;

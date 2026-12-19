@@ -31,6 +31,16 @@
 
 #define TAG "Application"
 
+#if CONFIG_WAKE_WORD_SWITCHING
+// The AFE must distinguish real idle standby from wake detection during
+// standalone speech/notifications. Playback can also be queued in Idle.
+extern "C" bool stackchan_wake_aec_standby() {
+    auto& app = Application::GetInstance();
+    return app.GetDeviceState() == kDeviceStateIdle &&
+           app.GetAudioService().IsPlaybackIdle();
+}
+#endif
+
 extern "C" bool stackchan_wake_reply_prepare_allowed() __attribute__((weak));
 extern "C" bool stackchan_wake_reply_manual_prepare_allowed() __attribute__((weak));
 extern "C" bool stackchan_wake_reply_play_allowed() __attribute__((weak));
@@ -1562,7 +1572,11 @@ void Application::HandleWakeWordDetectedEvent() {
                 return;
             }
         }
-        if (!PlayWakeReply(wake_word)) BeginWakeWordInvoke(wake_word);
+        if (!PlayWakeReply(wake_word)) {
+            // Keep the pre-existing no-reply/failed-admission fallback. It
+            // differs from an accepted reply that was later interrupted.
+            BeginWakeWordInvoke(wake_word);
+        }
     } else if (state == kDeviceStateNotifying) {
         StopNotification();
         BeginWakeWordInvoke(wake_word);
@@ -1667,23 +1681,31 @@ void Application::TickWakeReplyPreparation() {
 }
 
 bool Application::PlayWakeReply(const std::string& wake_word) {
-    if (connection_attempt_.Busy() || !stackchan_wake_reply_play_allowed || !stackchan_wake_reply_play_allowed() ||
-        !protocol_ || AudioChannelReady()) return false;
+    const auto fallback = [this](const char* reason) {
+        ESP_LOGI(TAG, "[SPEECH] kind=wake_reply phase=fallback managed_id=%lu reason=%s status=%s",
+                 static_cast<unsigned long>(conversation_.activity.generation), reason, WakeReplyStatus());
+        return false;
+    };
+    if (connection_attempt_.Busy()) return fallback("connection_busy");
+    if (!stackchan_wake_reply_play_allowed || !stackchan_wake_reply_play_allowed())
+        return fallback("board_mode");
+    if (!protocol_ || AudioChannelReady()) return fallback("transport");
     wake_reply::Ready ready;
     {
         // Do not hold this mutex while touching the LVGL display.
         std::lock_guard<std::mutex> admission(wake_reply_admission_mutex_);
-        if (wake_reply_cache_.Busy() || !audio_service_.IsPlaybackIdle()) return false;
+        if (wake_reply_cache_.Busy()) return fallback("cache_busy");
+        if (!audio_service_.IsPlaybackIdle()) return fallback("playback_busy");
         ready = wake_reply_cache_.Snapshot();
-        if (!ready.pcm) return false;
+        if (!ready.pcm) return fallback("cache_not_ready");
         auto activity = BeginActivity(AudioActivityType::WakeReply, 0, conversation_.activity);
-        if (!activity) return false;
+        if (!activity) return fallback("activity_unavailable");
         const auto id = speech_event_.Begin(AnnouncementKind::WakeReply, esp_timer_get_time(), nullptr, activity);
-        if (!id) { FinishActivity(activity, AudioActivityResult::Skipped); return false; }
+        if (!id) { FinishActivity(activity, AudioActivityResult::Skipped); return fallback("speech_slot_unavailable"); }
         pcm_subtitle_active_.store(false);
-        if (!audio_service_.PlayWakeReply(ready.pcm)) {
+        if (!audio_service_.PlayWakeReply(ready.pcm, &wake_reply_playback_)) {
             ReleaseSpeechEvent(speech_event_.Current(), "playback_failed");
-            return false;
+            return fallback("playback_admission_failed");
         }
         speech_event_.Advance(id, SpeechEventPhase::Playing);
     }
@@ -1695,10 +1717,11 @@ bool Application::PlayWakeReply(const std::string& wake_word) {
     if (!SetDeviceState(kDeviceStateSpeaking)) {
         audio_service_.ResetDecoder();
         ReleaseSpeechEvent(speech_event_.Current(), "canceled_state_changed");
+        wake_reply_playback_ = {};
         wake_word_handoff_pending_ = false;
         wake_word_after_announcement_.clear();
         tts_stop_pending_ = false;
-        return false;
+        return fallback("state_changed");
     }
     RecordSpeechText(speech_event_.Current().activity, "wake_reply", ready.text.c_str());
     Board::GetInstance().GetDisplay()->SetChatMessage("assistant", ready.text.c_str());
@@ -2329,6 +2352,12 @@ void Application::FinishAnnouncement(const char* result, uint32_t expected_id) {
         return;
     }
     const bool local = event.kind == AnnouncementKind::WakeReply;
+    if (local && std::strcmp(result, "completed") == 0 &&
+        !audio_service_.WakeReplyPlaybackCompleted(wake_reply_playback_)) {
+        // A reset/discard can also produce PLAYBACK_DRAINED. Never hand off
+        // a locally accepted wake reply that did not finish its own PCM.
+        result = "playback_failed";
+    }
     if (!local && std::strcmp(result, "completed") == 0 &&
         (aborted_ || (event.phase != SpeechEventPhase::Playing && event.phase != SpeechEventPhase::Draining) ||
          audio_service_.GetPlaybackDiagnostics().output == 0))
@@ -2350,6 +2379,7 @@ void Application::FinishAnnouncement(const char* result, uint32_t expected_id) {
     // have finished. The local wake reply connects directly, without IDLE.
     ReleaseSpeechEvent(event, result, !local);
     if (local) {
+        wake_reply_playback_ = {};
         const bool handoff = completed && wake_word_handoff_pending_.load() &&
             !low_battery_mode_.load() && GetDeviceState() == kDeviceStateSpeaking && protocol_;
         if (handoff) {

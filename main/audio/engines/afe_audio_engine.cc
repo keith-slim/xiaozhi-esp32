@@ -31,6 +31,7 @@ extern "C" {
 const char* stackchan_wake_wakenet_model(void) __attribute__((weak));
 void stackchan_wake_afe_created(const char* wakenet_model) __attribute__((weak));
 bool stackchan_wake_micro_active(void) __attribute__((weak));
+bool stackchan_wake_aec_standby(void) __attribute__((weak));
 bool stackchan_wake_display_name(char* name, size_t capacity) __attribute__((weak));
 uint32_t stackchan_wake_generation(void) __attribute__((weak));
 int stackchan_wake_micro_feed(const int16_t* samples, size_t count, char* name,
@@ -574,7 +575,7 @@ void AfeAudioEngine::UpdateAecState() {
     afe_control_dirty_ = true;
 }
 
-void AfeAudioEngine::ApplyAfeControls() {
+void AfeAudioEngine::ApplyAfeControls(bool standby) {
     EventBits_t bits = xEventGroupGetBits(event_group_);
     const bool wake_enabled = (bits & kWakeWordEnabled) != 0;
     const bool voice_enabled = (bits & kVoiceProcessingEnabled) != 0;
@@ -590,11 +591,10 @@ void AfeAudioEngine::ApplyAfeControls() {
         }
     }
     if (codec_->input_reference()) {
-        // Keep the detector PCM free of the aggressive AEC NLP during
-        // microWakeWord-only standby. Voice processing and WakeNet retain
-        // their previous AEC behavior, including overlapping wake/voice.
+        // Only actual idle standby bypasses AEC, never standalone speech,
+        // notifications, or any voice-processing/WakeNet path.
         const bool enable_aec = afe_audio_policy::ShouldEnableAec(
-            wake_enabled, micro_active, voice_enabled, device_aec_enabled_.load());
+            wake_enabled, micro_active, voice_enabled, device_aec_enabled_.load(), standby);
         if (enable_aec) {
             afe_iface_->enable_aec(afe_data_);
         } else {
@@ -670,6 +670,7 @@ void AfeAudioEngine::ProcessingTask() {
         timing_last_log_us = now;
     };
 
+    bool previous_standby = false;
     while (true) {
         xEventGroupWaitBits(event_group_, kAfeActive, pdFALSE, pdTRUE, portMAX_DELAY);
         ApplyPendingReset();
@@ -683,10 +684,24 @@ void AfeAudioEngine::ProcessingTask() {
             afe_control_dirty_ = true;
         }
 #endif
+        bool standby = false;
+#if CONFIG_WAKE_WORD_SWITCHING
+        const auto control_bits = xEventGroupGetBits(event_group_);
+        if ((control_bits & kWakeWordEnabled) && !(control_bits & kVoiceProcessingEnabled) &&
+            wake_detector_ == WakeDetector::kWakeNet && MicroWakeActive() &&
+            stackchan_wake_aec_standby) {
+            standby = stackchan_wake_aec_standby();
+        }
+#endif
+        // The playback/idle state can change without toggling the wake bit.
+        if (standby != previous_standby) {
+            previous_standby = standby;
+            afe_control_dirty_ = true;
+        }
         if (afe_control_dirty_.exchange(false)) {
             // WakeNet/AEC toggles are not safe against a concurrent fetch,
             // so they are applied here, in the task that owns the fetch side.
-            ApplyAfeControls();
+            ApplyAfeControls(standby);
         }
         // Only the fetch owner changes WakeNet settings, never the HTTP task.
         ApplyWakeNetThreshold();

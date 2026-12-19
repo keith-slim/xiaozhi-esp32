@@ -1,18 +1,17 @@
 #include "../main/audio/engines/afe_aec_policy.h"
 
-// Exhaustively verify that the only changed state is microWakeWord standby.
-// This covers WakeNet/fallback, no detector, voice-only and overlapping modes.
+// All 32 combinations: AEC bypass only during actual micro-only standby.
 constexpr bool CheckPolicy() {
-    for (int flags = 0; flags < 16; ++flags) {
+    for (int flags = 0; flags < 32; ++flags) {
         const bool wake = (flags & 1) != 0;
         const bool micro = (flags & 2) != 0;
         const bool voice = (flags & 4) != 0;
         const bool device_aec = (flags & 8) != 0;
+        const bool standby = (flags & 16) != 0;
         const bool previous = wake || (device_aec && voice);
-        const bool expected = (wake && micro && !voice) ? false : previous;
-        if (afe_audio_policy::ShouldEnableAec(wake, micro, voice, device_aec) != expected) {
+        const bool expected = (wake && micro && !voice && standby) ? false : previous;
+        if (afe_audio_policy::ShouldEnableAec(wake, micro, voice, device_aec, standby) != expected)
             return false;
-        }
     }
     return true;
 }

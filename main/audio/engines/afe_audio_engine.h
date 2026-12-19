@@ -116,7 +116,7 @@ private:
     void ProcessingTask();
     void UpdateActiveState();
     void UpdateAecState();
-    void ApplyAfeControls();
+    void ApplyAfeControls(bool standby);
     void ApplyWakeNetThreshold();
     void ApplyPendingReset();
     void AppendConversationAudio(const int16_t* data, size_t samples, size_t stride);

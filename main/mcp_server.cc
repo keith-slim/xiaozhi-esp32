@@ -667,7 +667,8 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
     };
 
 #ifdef ESP_PLATFORM
-    if (tool_name == "self.camera.take_photo") {
+    if (tool_name == "self.camera.take_photo" ||
+        tool_name == "self.camera.show_last_photo") {
         using PhotoTask = std::function<void()>;
         auto* task = new (std::nothrow) PhotoTask(std::move(run_tool));
         if (task == nullptr) {

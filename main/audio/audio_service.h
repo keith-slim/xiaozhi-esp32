@@ -192,6 +192,9 @@ private:
     std::mutex decoder_mutex_;
     std::mutex input_resampler_mutex_;
     esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    esp_ae_rate_cvt_handle_t physical_mic_resampler_ = nullptr;
+#endif
     std::vector<int16_t> input_resample_buffer_; // input_resampler_mutex_
     esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
 

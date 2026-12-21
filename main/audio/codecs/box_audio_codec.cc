@@ -203,12 +203,22 @@ void BoxAudioCodec::EnableInput(bool enable) {
             .sample_rate = (uint32_t)output_sample_rate_,
             .mclk_multiple = 0,
         };
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+        // CoreP4X wires ES7210 TDMOUT to a single data pin. Read every
+        // slot so DMA delivers the full frame, including the second mic.
+        fs.channel_mask = I2S_TDM_SLOT0 | I2S_TDM_SLOT1 | I2S_TDM_SLOT2 | I2S_TDM_SLOT3;
+#else
         if (input_reference_) {
             fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
         }
+#endif
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
-            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
+        auto mic_gain_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0);
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+        // This mask addresses the analog inputs MIC1 and MIC2.
+        mic_gain_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
+#endif
+        ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_, mic_gain_mask, input_gain_));
         if (input_reference_ && reference_gain_channel_ >= 0) {
             // ES7210 gain masks use physical MIC numbering, which differs
             // from the TDM slot order (MIC1, MIC3, MIC2, MIC4).
@@ -245,9 +255,30 @@ void BoxAudioCodec::EnableOutput(bool enable) {
 }
 
 int BoxAudioCodec::Read(int16_t* dest, int samples) {
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    physical_microphones_.clear();
+    if (!input_enabled_ || samples <= 0 || samples % input_channels_ != 0) return 0;
+
+    constexpr size_t kTdmSlots = 4;
+    constexpr size_t kMic1 = 0, kReference = 1, kMic2 = 2;
+    const size_t frames = samples / input_channels_;
+    tdm_input_.resize(frames * kTdmSlots);
+    const int ret = esp_codec_dev_read(input_dev_, tdm_input_.data(), tdm_input_.size() * sizeof(int16_t));
+    if (ret != ESP_CODEC_DEV_OK) return 0;
+
+    physical_microphones_.resize(frames * 2);
+    for (size_t i = 0; i < frames; ++i) {
+        const auto* slots = tdm_input_.data() + i * kTdmSlots;
+        dest[i * input_channels_] = slots[kMic1];
+        if (input_reference_) dest[i * input_channels_ + 1] = slots[kReference];
+        physical_microphones_[i * 2] = slots[kMic1];
+        physical_microphones_[i * 2 + 1] = slots[kMic2];
+    }
+#else
     if (input_enabled_) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
     }
+#endif
     return samples;
 }
 

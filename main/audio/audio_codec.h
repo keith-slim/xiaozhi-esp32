@@ -5,6 +5,7 @@
 #include <freertos/event_groups.h>
 #include <driver/i2s_std.h>
 #include <esp_idf_version.h>
+#include "sdkconfig.h"
 
 #include <vector>
 #include <string>
@@ -36,6 +37,10 @@ public:
 
     virtual void OutputData(std::vector<int16_t>& data);
     virtual bool InputData(std::vector<int16_t>& data);
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    // Valid on the audio input task until its next InputData call.
+    virtual const std::vector<int16_t>* PhysicalMicrophones() const { return nullptr; }
+#endif
     virtual void Start();
 
     inline bool duplex() const { return duplex_; }

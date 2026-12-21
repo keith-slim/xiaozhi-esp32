@@ -23,6 +23,11 @@ private:
     int reference_gain_channel_ = -1;
     float reference_gain_ = 0.0f;
 
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    std::vector<int16_t> tdm_input_;
+    std::vector<int16_t> physical_microphones_;
+#endif
+
     void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                               gpio_num_t din);
 
@@ -37,6 +42,9 @@ public:
                   float reference_gain = 0.0f, float pa_voltage = 5.0f);
     virtual ~BoxAudioCodec();
 
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    const std::vector<int16_t>* PhysicalMicrophones() const override { return &physical_microphones_; }
+#endif
     virtual void SetOutputVolume(int volume) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;

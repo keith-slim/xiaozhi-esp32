@@ -70,6 +70,9 @@ AudioService::~AudioService() {
     if (output_resampler_ != nullptr) {
         esp_ae_rate_cvt_close(output_resampler_);
     }
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    if (physical_mic_resampler_) esp_ae_rate_cvt_close(physical_mic_resampler_);
+#endif
 }
 
 void AudioService::Initialize(AudioCodec* codec) {
@@ -106,6 +109,14 @@ void AudioService::Initialize(AudioCodec* codec) {
         if (input_resampler_ == nullptr) {
             ESP_LOGE(TAG, "Failed to create input resampler, error code: %d", resampler_ret);
         }
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+        // MM needs its own filter history. The existing MR converter is
+        // still reserved for AFE/wake-word/AEC.
+        auto mic_cfg = RATE_CVT_CFG(codec->input_sample_rate(), ESP_AUDIO_SAMPLE_RATE_16K, 2);
+        const auto mic_ret = esp_ae_rate_cvt_open(&mic_cfg, &physical_mic_resampler_);
+        if (mic_ret != ESP_AE_ERR_OK)
+            ESP_LOGE(TAG, "Failed to create physical microphone resampler: %d", mic_ret);
+#endif
     }
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
@@ -338,6 +349,9 @@ void AudioService::AudioInputTask() {
     // Input engines read from this buffer without taking ownership. Reuse
     // capacity across 10-ms frames instead of allocating on every read.
     std::vector<int16_t> capture_data;
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+    std::vector<int16_t> physical_mics_16k;
+#endif
     int64_t timing_last_log_us = esp_timer_get_time();
     auto report_input_timing = [&]() {
         const int64_t now = esp_timer_get_time();
@@ -438,7 +452,36 @@ void AudioService::AudioInputTask() {
             const bool read_ok = ReadAudioData(capture_data, 16000, samples);
             const int64_t read_end = esp_timer_get_time();
             if (read_ok) {
-#if CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+                const auto* mics = codec_->PhysicalMicrophones();
+                if (mics && !mics->empty() && codec_->input_sample_rate() != 16000) {
+                    uint32_t capacity = 0;
+                    const auto frames = static_cast<uint32_t>(mics->size() / 2);
+                    if (physical_mic_resampler_ &&
+                        esp_ae_rate_cvt_get_max_out_sample_num(physical_mic_resampler_, frames, &capacity) ==
+                            ESP_AE_ERR_OK && capacity > 0) {
+                        physical_mics_16k.resize(capacity * 2);
+                        if (esp_ae_rate_cvt_process(physical_mic_resampler_,
+                                const_cast<int16_t*>(mics->data()), frames, physical_mics_16k.data(),
+                                &capacity) == ESP_AE_ERR_OK) {
+                            physical_mics_16k.resize(capacity * 2);
+                            mics = &physical_mics_16k;
+                        } else {
+                            esp_ae_rate_cvt_reset(physical_mic_resampler_);
+                            mics = nullptr;
+                        }
+                    } else {
+                        mics = nullptr;
+                    }
+                }
+                if (mics && mics->size() >= 2) {
+                    Board::GetInstance().OnAudioInputFrame(mics->data(), mics->size() / 2, 2, 2);
+                    if (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) {
+                        mic1_stats.Observe(mics->data(), mics->size(), 2);
+                        mic2_stats.Observe(mics->data() + 1, mics->size() - 1, 2);
+                    }
+                }
+#elif CONFIG_BOARD_TYPE_STACKCHAN || CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN
                 const size_t channels = codec_->input_channels();
                 const size_t microphone_channels = channels - (codec_->input_reference() ? 1u : 0u);
                 // The StackChan board copies MIC1/MIC2 into a bounded PSRAM
@@ -474,6 +517,9 @@ void AudioService::AudioInputTask() {
                 }
                 continue;
             }
+#if defined(CONFIG_BOARD_TYPE_M5STACK_STACK_CHAN_P4X)
+            if (physical_mic_resampler_) esp_ae_rate_cvt_reset(physical_mic_resampler_);
+#endif
             ++read_failures;
             report_input_timing();
         }

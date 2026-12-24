@@ -1,4 +1,5 @@
 #include "websocket_protocol.h"
+#include "websocket_connect_policy.h"
 #include "application.h"
 #include "audio/opus_stream_format.h"
 #include "board.h"
@@ -214,6 +215,28 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
         if (intentional_close_) intentional_close_->store(true);
     }
     ExchangeSocket(nullptr).reset();
+    // Do not create the socket, headers or their lazily-initialized
+    // mutexes/semaphores while internal RAM is drained (face tracking
+    // first load). Wait briefly for transient pressure to settle;
+    // on timeout fail cleanly so a later attempt can reconnect.
+    {
+        const int64_t deadline = esp_timer_get_time() +
+            static_cast<int64_t>(websocket_connect_policy::kMemoryWaitTimeoutMs) * 1000;
+        while (!websocket_connect_policy::HasConnectMemory(
+                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                   heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT))) {
+            if ((cancel && cancel->load()) || esp_timer_get_time() >= deadline) {
+                ESP_LOGE(TAG, "Insufficient internal RAM for websocket connect: free=%u largest=%u",
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+                if (report_errors && !(cancel && cancel->load())) {
+                    SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+                }
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(websocket_connect_policy::kMemoryWaitPollMs));
+        }
+    }
     session_id_.clear();
     server_sample_rate_ = 24000;
     server_frame_duration_ = OPUS_FRAME_DURATION_MS;
@@ -239,13 +262,30 @@ bool WebsocketProtocol::OpenAudioChannelInternal(bool report_errors, const std::
         ESP_LOGE(TAG, "Failed to create websocket");
         return false;
     }
-    auto intentional_close = std::make_shared<std::atomic<bool>>(false);
+    // nothrow: under memory pressure these must fail the attempt, not
+    // throw through the connection worker.
+    std::shared_ptr<std::atomic<bool>> intentional_close(
+        new (std::nothrow) std::atomic<bool>(false));
+    std::shared_ptr<std::atomic<bool>> disconnect_notified(
+        new (std::nothrow) std::atomic<bool>(false));
+    if (!intentional_close || !disconnect_notified) {
+        ESP_LOGE(TAG, "Failed to allocate websocket connection state");
+        socket.reset();
+        return false;
+    }
     {
-        std::lock_guard<std::mutex> lock(hello_mutex_);
-        intentional_close_ = intentional_close;
+        std::shared_ptr<std::atomic<bool>> retired;
+        {
+            std::lock_guard<std::mutex> lock(hello_mutex_);
+            retired = std::move(intentional_close_);
+            intentional_close_ = intentional_close;
+        }
+        // Destroy the retired flag outside hello_mutex_: its last
+        // reference may be released here, and callbacks that still
+        // hold it take hello_mutex_ on disconnect.
+        retired.reset();
     }
     ExchangeSocket(socket);
-    auto disconnect_notified = std::make_shared<std::atomic<bool>>(false);
 
     if (!token.empty()) {
         // If token not has a space, add "Bearer " prefix

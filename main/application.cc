@@ -518,22 +518,14 @@ void Application::Run() {
                     // original wake-word path resumes when genuinely idle.
                 }
             }
-            // The handoff wait itself is bounded: if the announcement,
-            // connection attempt, or socket close never settles, idle
-            // recovery (pose, idle motion) must not stay suppressed.
-            if (wake_word_handoff_pending_) {
-                const int64_t now_us = esp_timer_get_time();
-                if (!wake_word_handoff_since_us_) {
-                    wake_word_handoff_since_us_ = now_us;
-                } else if (now_us - wake_word_handoff_since_us_ > 90000000) {
-                    ESP_LOGW(TAG, "[SPEECH] kind=wake_word phase=handoff_timeout");
-                    wake_word_after_announcement_.clear();
-                    wake_word_handoff_pending_ = false;
-                    wake_word_handoff_since_us_ = 0;
-                }
-            } else {
-                wake_word_handoff_since_us_ = 0;
-            }
+            // No handoff deadline: the pending wake word is consumed
+            // below when the announcement has ended and its socket is
+            // closed (CloseAudioChannel clears readiness synchronously,
+            // the close event settles state to Idle), dropped when the
+            // user starts another dialogue, and cancelled by stop
+            // listening / low battery. Each path that sets it has its
+            // paired clear; idle recovery is suppressed only while
+            // that owner is genuinely still handing off.
             // Voice-first wake follows the regular listening path only after
             // the announcement has ended AND its socket is fully closed.
             if (pending_wake_word_greeting_.empty() &&
@@ -1464,6 +1456,10 @@ void Application::HandleStartListeningEvent() {
 }
 
 void Application::HandleStopListeningEvent() {
+    // Explicit stop cancels a wake word still handing off from its
+    // greeting announcement; it must not start listening afterwards.
+    if (wake_word_handoff_pending_.exchange(false))
+        wake_word_after_announcement_.clear();
     if (deferred_wake_reply_action_.exchange(DeferredWakeReplyAction::None) != DeferredWakeReplyAction::None) {
         deferred_wake_reply_word_.clear();
         if (GetDeviceState() == kDeviceStateIdle && !low_battery_mode_.load())

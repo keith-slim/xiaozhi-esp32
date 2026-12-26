@@ -276,6 +276,7 @@ private:
     bool PlayWakeReply(const std::string& wake_word);
     std::string wake_word_after_announcement_; // Main-task only, resumed after socket close.
     std::atomic<bool> wake_word_handoff_pending_{false}; // Also observed by the perception worker.
+    int64_t wake_word_handoff_since_us_ = 0; // Main-task only; bounds the handoff wait.
     std::string pending_wake_word_greeting_; // Used when wake word interrupts standalone speech.
     const char* pending_wake_word_greeting_kind_ = "wake_word";
     int64_t pending_wake_word_since_us_ = 0; // Bounded fallback if the greeting cannot start.
